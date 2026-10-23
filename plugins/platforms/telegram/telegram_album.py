@@ -67,11 +67,14 @@ def _uncertain(result: SendResult) -> bool:
 
 
 async def send_animations(adapter: Any, chat_id: str, animations: list[tuple], metadata: Optional[dict],
-                          human_delay: float) -> tuple[bool, bool, list]:
+                          human_delay: float, outcome: Optional[dict] = None) -> tuple[bool, bool, list]:
     """GIFs one by one (``send_animation``: they cannot join a media group) -> ``(delivered, ambiguous, linked)``,
     with the photos' verdict: a GIF that may be in the chat counts as both, never as a failure; ``linked``
-    = URLs that went out as text instead."""
+    = URLs that went out as text instead.
+    KC: ``outcome`` (when given) gets ``lost`` (a GIF that failed and is not queued for a re-upload)."""
     delivered, ambiguous, linked = False, False, []
+    outcome = {} if outcome is None else outcome
+    outcome.setdefault("lost", False)
     for image_url, alt_text in animations:
         if human_delay > 0:
             await asyncio.sleep(human_delay)
@@ -81,10 +84,14 @@ async def send_animations(adapter: Any, chat_id: str, animations: list[tuple], m
         except Exception as exc:  # a per-GIF failure is reported, never fatal to the batch
             from plugins.platforms.telegram.adapter import _redact_telegram_error_text
             logger.error("[%s] Error sending image: %s", adapter.name, _redact_telegram_error_text(exc), exc_info=True)
+            outcome["lost"] = True
             continue
         uncertain = _uncertain(result)
         if not result.success and not uncertain:
             logger.error("[%s] Failed to send image: %s", adapter.name, result.error)
+            # KC: a flood-deferred GIF is re-uploaded later, as a deferred photo is (``_send_each``): not lost.
+            if not (isinstance(result.raw_response, dict) and result.raw_response.get("deferred_upload")):
+                outcome["lost"] = True
         ambiguous = ambiguous or uncertain
         delivered = delivered or (result.success and not result.link_fallback) or uncertain
         linked += [image_url] if result.success and result.link_fallback else []
@@ -92,11 +99,12 @@ async def send_animations(adapter: Any, chat_id: str, animations: list[tuple], m
 
 
 async def _send_each(adapter: Any, chat_id: str, photos: list[tuple], metadata: Optional[dict], human_delay: float,
-                     failed: list, deferred: list, linked: list) -> tuple[bool, bool]:
+                     failed: list, deferred: list, linked: list, footer: Optional[dict] = None) -> tuple[bool, bool]:
     """One upload per photo (``send_image_file``'s photo -> document fallbacks); failures land in
     ``failed``, and those a flood window deferred to a later re-upload also in ``deferred``; a photo
     sent as its URL (and caption) in text lands in ``linked``, not delivered (#160210).
-    Returns ``(delivered, ambiguous)``: a photo that may be in the chat counts as both."""
+    Returns ``(delivered, ambiguous)``: a photo that may be in the chat counts as both.
+    KC: ``footer["outcome"]`` records the footer-carrying photo's own send (its URL may repeat)."""
     delivered = ambiguous = False
     for photo_idx, (image_url, alt_text) in enumerate(photos):
         if human_delay > 0 and photo_idx > 0:
@@ -107,10 +115,21 @@ async def _send_each(adapter: Any, chat_id: str, photos: list[tuple], metadata: 
         delivered = delivered or (result.success and not result.link_fallback) or uncertain
         if result.success and result.link_fallback:
             linked.append(image_url)
+        is_deferred = False
         if not result.success and not uncertain:
             failed.append((_local_path(image_url) or image_url, result.error or "send failed"))
             if isinstance(result.raw_response, dict) and result.raw_response.get("deferred_upload"):
                 deferred.append(image_url)  # flood control: re-uploaded later with its caption
+                is_deferred = True
+        if footer is not None and getattr(alt_text, "runtime_footer", ""):
+            # KC: a refused photo whose caption still went out as text (``emit_media_warning`` with
+            # warnings hidden) carried the footer into the chat, as a link fallback does.
+            # (``caption_uncertain``: the caption's receipt was lost, so it may be in the chat: never a second footer.)
+            raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+            caption_sent = bool(raw.get("caption_sent") or raw.get("caption_uncertain"))
+            footer["outcome"] = ("landed" if (result.success and not result.link_fallback) or uncertain
+                                 else "linked" if result.success else "deferred" if is_deferred
+                                 else "linked" if caption_sent else "failed")
     return delivered, ambiguous
 
 
@@ -193,6 +212,7 @@ async def _send_chunk(adapter: Any, chat_id: str, media: list, opened: list, met
 async def send_photo_album(
     adapter: Any, chat_id: str, photos: list[tuple], metadata: Optional[dict] = None, human_delay: float = 0.0,
     *, delivered: bool = False, ambiguous: bool = False, per_photo_fallback: bool = True, linked: Optional[list] = None,
+    prior_lost: bool = False,
 ) -> SendResult:
     """Send ``(url, alt)`` photos as albums. ``success`` = at least one photo delivered or possibly
     delivered; ``raw_response`` carries ``failed`` (``[(photo, error)]``), ``deferred`` (the photo
@@ -206,6 +226,7 @@ async def send_photo_album(
     deferred: list[str] = []
     linked = list(linked or [])  # incl. GIF links sent before the album
     refused: list[tuple] = []
+    footer: dict = {}  # KC: the footer-carrying photo's own outcome (``caption_landed`` reads it)
     try:
         from telegram import InputMediaPhoto
     except ImportError:  # SDK without media groups: every photo goes on its own
@@ -224,6 +245,8 @@ async def send_photo_album(
             try:
                 metadata = await _send_chunk(adapter, chat_id, media, opened, metadata)
                 delivered = True
+                if any(getattr(alt, "runtime_footer", "") for _url, alt in sent):
+                    footer["outcome"] = "landed"
                 continue
             except Exception as err:
                 if reply_lost(err):
@@ -231,11 +254,13 @@ async def send_photo_album(
                         "[%s] send_media_group reply lost (chunk %d/%d); not resending, it may have been posted: %s",
                         adapter.name, chunk_idx + 1, len(chunks), redact(err), exc_info=True)
                     ambiguous = delivered = True
+                    if any(getattr(alt, "runtime_footer", "") for _url, alt in sent):
+                        footer["outcome"] = "landed"  # may be in the chat: never a second footer
                     continue
                 logger.warning("[%s] send_media_group refused (chunk %d/%d), falling back to per-image: %s",
                                adapter.name, chunk_idx + 1, len(chunks), redact(err), exc_info=True)
         if per_photo_fallback:
-            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, sent, metadata, human_delay, failed, deferred, linked)
+            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, sent, metadata, human_delay, failed, deferred, linked, footer)
             delivered, ambiguous = delivered or each_delivered, ambiguous or each_ambiguous
         else:
             # The caller's per-file fallback runs after we return, so later albums would land
@@ -244,11 +269,24 @@ async def send_photo_album(
             break
     if not chunks:  # no media-group support
         if per_photo_fallback:
-            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, photos, metadata, human_delay, failed, deferred, linked)
+            each_delivered, each_ambiguous = await _send_each(adapter, chat_id, photos, metadata, human_delay, failed, deferred, linked, footer)
             delivered, ambiguous = delivered or each_delivered, ambiguous or each_ambiguous
         else:
             refused = list(photos)
     detail = {"failed": failed, "deferred": deferred, "linked": linked, "refused": refused, "ambiguous": ambiguous} \
         if failed or linked or refused or ambiguous else None
+    if detail is not None and footer.get("outcome"):
+        detail["footer"] = footer["outcome"]
     error = None if delivered or refused else "all images failed to send" + (f": {failed[0][1]}" if failed else "")
-    return SendResult(success=delivered, error=error, raw_response=detail)
+    # KC: photos definitely lost. A flood-deferred photo sits in ``failed`` and ``deferred`` alike and is
+    # re-uploaded later, so only the rest count (as live read a deferred photo).
+    lost = len(failed) - len(deferred)
+    # Every photo (and GIF before them, whose links are in ``linked``) that reached the chat went out as
+    # its link and none was delivered (#160210): upstream's ``link_fallback``, as the base adapter sets it.
+    link_only = not delivered and not refused and bool(linked)
+    # KC: a batch that definitely lost a photo (or a GIF sent before them, ``prior_lost``) beside a delivered
+    # or linked one is incomplete, as the base adapter's ``send_multiple_images`` marks it, whether or not
+    # the footer-carrying photo landed.
+    error_kind = "partial" if (delivered or link_only) and (lost > 0 or prior_lost) else None
+    return SendResult(success=delivered, error=error, raw_response=detail, link_fallback=link_only,
+                      error_kind=error_kind)
