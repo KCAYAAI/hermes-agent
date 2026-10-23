@@ -979,7 +979,9 @@ def _new_scope_moved_since_publish(scope, sig) -> bool:
 _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]] = {
     "pet.changed": (2.0, _pet_sig, _pet_changed_payload),
     "cron.changed": (1.0, lambda: _home_mtime_ns("cron", "jobs.json"), dict),
-    "sessions.changed": (0.5, _sessions_sig, dict, _sessions_changed_payload),
+    # 2.0 s, not 0.5 s: the sessions broadcast floor is already 2.0 s, so clients see the same
+    # cadence while each served store is probed a quarter as often under constant Slack writes.
+    "sessions.changed": (2.0, _sessions_sig, dict, _sessions_changed_payload),
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
