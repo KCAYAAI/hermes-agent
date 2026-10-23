@@ -192,6 +192,9 @@ def _mirror_config_to_env(config, user, file_has_terminal_config):
     redact = cfg_get(user, "security", "redact_secrets")
     if redact is not None:
         os.environ["HERMES_REDACT_SECRETS"] = str(redact).lower()
+    redact_phones = cfg_get(user, "security", "redact_phones")
+    if redact_phones is not None:
+        os.environ["HERMES_REDACT_PHONES"] = str(redact_phones).lower()
     # Session-search index knob (hermes_state reads the env carrier).
     slow_ms = cfg_get(user, "sessions", "search_slow_ms", default=_UNSET)
     if slow_ms is not _UNSET:
