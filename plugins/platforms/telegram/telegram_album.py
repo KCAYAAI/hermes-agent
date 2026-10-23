@@ -67,10 +67,14 @@ def _uncertain(result: SendResult) -> bool:
 
 
 async def send_animations(adapter: Any, chat_id: str, animations: list[tuple], metadata: Optional[dict],
-                          human_delay: float) -> tuple[bool, bool]:
+                          human_delay: float, outcome: Optional[dict] = None) -> tuple[bool, bool]:
     """GIFs one by one (``send_animation``: they cannot join a media group) -> ``(delivered, ambiguous)``,
-    with the photos' verdict: a GIF that may be in the chat counts as both, never as a failure."""
+    with the photos' verdict: a GIF that may be in the chat counts as both, never as a failure.
+    KC: ``outcome`` (when given) gets ``linked`` (a GIF sent as its link) and ``lost`` (one that failed)."""
     delivered = ambiguous = False
+    outcome = {} if outcome is None else outcome
+    outcome.setdefault("linked", False)
+    outcome.setdefault("lost", False)
     for image_url, alt_text in animations:
         if human_delay > 0:
             await asyncio.sleep(human_delay)
@@ -80,10 +84,13 @@ async def send_animations(adapter: Any, chat_id: str, animations: list[tuple], m
         except Exception as exc:  # a per-GIF failure is reported, never fatal to the batch
             from plugins.platforms.telegram.adapter import _redact_telegram_error_text
             logger.error("[%s] Error sending image: %s", adapter.name, _redact_telegram_error_text(exc), exc_info=True)
+            outcome["lost"] = True
             continue
         uncertain = _uncertain(result)
         if not result.success and not uncertain:
             logger.error("[%s] Failed to send image: %s", adapter.name, result.error)
+            outcome["lost"] = True
+        outcome["linked"] = outcome["linked"] or (result.success and result.link_fallback)
         ambiguous = ambiguous or uncertain
         delivered = delivered or (result.success and not result.link_fallback) or uncertain
     return delivered, ambiguous
@@ -191,6 +198,7 @@ async def _send_chunk(adapter: Any, chat_id: str, media: list, opened: list, met
 async def send_photo_album(
     adapter: Any, chat_id: str, photos: list[tuple], metadata: Optional[dict] = None, human_delay: float = 0.0,
     *, delivered: bool = False, ambiguous: bool = False, per_photo_fallback: bool = True,
+    prior_linked: bool = False, prior_lost: bool = False,
 ) -> SendResult:
     """Send ``(url, alt)`` photos as albums. ``success`` = at least one photo delivered or possibly
     delivered; ``raw_response`` carries ``failed`` (``[(photo, error)]``), ``deferred`` (the photo
@@ -249,4 +257,8 @@ async def send_photo_album(
     detail = {"failed": failed, "deferred": deferred, "linked": linked, "refused": refused, "ambiguous": ambiguous} \
         if failed or linked or refused or ambiguous else None
     error = None if delivered or refused else "all images failed to send" + (f": {failed[0][1]}" if failed else "")
-    return SendResult(success=delivered, error=error, raw_response=detail)
+    # KC: every photo (and every GIF sent before them, ``prior_*``) went out as its link and nothing
+    # failed, was refused or may be in the chat: not delivered media (#160210), but nothing was lost.
+    link_only = (not delivered and not ambiguous and not failed and not refused and not prior_lost
+                 and bool(linked or prior_linked))
+    return SendResult(success=delivered, error=error, raw_response=detail, link_fallback=link_only)
