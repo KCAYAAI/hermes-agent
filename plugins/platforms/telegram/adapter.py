@@ -4905,11 +4905,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         animations = [img for img in images if is_anim(img[0])]
         photos = [img for img in images if not is_anim(img[0])]
         from plugins.platforms.telegram.telegram_album import send_animations, send_photo_album
-        delivered, ambiguous, linked = await send_animations(self, chat_id, animations, metadata, human_delay)  # a lost GIF receipt stays unknown
+        gifs: dict = {}  # KC: lost GIFs, for the batch's incomplete-reply verdict (r39 review)
+        delivered, ambiguous, linked = await send_animations(self, chat_id, animations, metadata, human_delay, gifs)  # a lost GIF receipt stays unknown
         if not photos:
             return SendResult(success=delivered, error=None if delivered else "all images failed to send", link_fallback=bool(linked) and not delivered,
-                              raw_response={"ambiguous": True} if ambiguous else None)
-        return await send_photo_album(self, chat_id, photos, metadata, human_delay, delivered=delivered, ambiguous=ambiguous, linked=linked)
+                              raw_response={"ambiguous": True} if ambiguous else None,
+                              # KC: a lost GIF makes the reply incomplete, beside a delivered one or a linked one
+                              error_kind="partial" if gifs["lost"] and (delivered or linked) else None)
+        return await send_photo_album(self, chat_id, photos, metadata, human_delay, delivered=delivered, ambiguous=ambiguous, linked=linked,
+                                      prior_lost=gifs["lost"])
 
     async def send_image_file(
         self, chat_id: str, image_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
