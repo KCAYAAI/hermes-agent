@@ -3326,9 +3326,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     retry.remove((image_url, alt_text))
                     linked = linked or sent.success
                     partial = partial or not sent.success  # the link was all that was left of this image
-                if len(file_uploads) + len(refused) < len(chunk):
-                    partial = True  # some images could not be read and left no link (missing local file)
+                # Some images could not be read and left no link either (a missing local file).
+                chunk_partial = len(file_uploads) + len(refused) < len(chunk)
                 if not file_uploads:
+                    partial = partial or chunk_partial
                     continue
                 initial_comment = "\n".join(initial_comment_parts) if initial_comment_parts else ""
                 logger.info(
@@ -3339,17 +3340,24 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     thread_ts=thread_ts)
                 self._record_uploaded_file_thread(chat_id, thread_ts, metadata)
                 delivered = True
+                partial = partial or chunk_partial
             except Exception as e:
                 logger.warning(
                     "[Slack] Multi-image files_upload_v2 failed (chunk %d/%d), falling back to per-image: %s",
                     chunk_idx + 1, len(chunks), e, exc_info=True)
                 fallback = await super().send_multiple_images(chat_id, retry, metadata, human_delay=human_delay)
                 delivered, linked = delivered or fallback.success, linked or fallback.link_fallback
-                partial = partial or not fallback.success or fallback.error_kind == "partial"
+                # KC: the per-image fallback resends everything this chunk still owes, so its outcome
+                # replaces the chunk's provisional collection loss (earlier chunks keep theirs). A
+                # fallback whose only sends were links lost nothing (r39 review); the base marks a
+                # lost image with ``error_kind="partial"``.
+                partial = partial or fallback.error_kind == "partial" or (
+                    not fallback.success and not fallback.link_fallback)
         if delivered and partial:  # KC: delivered (no error, as upstream #160210 reads it) but incomplete
             return SendResult(success=True, error_kind="partial")
         return SendResult(success=delivered, error=None if delivered else "all images failed to send",
-                          link_fallback=linked and not delivered)
+                          link_fallback=linked and not delivered,
+                          error_kind="partial" if linked and not delivered and partial else None)
 
     def _record_uploaded_file_thread(
         self, chat_id: str, thread_ts: Optional[str], metadata: Optional[dict[str, Any]] = None
