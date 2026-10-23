@@ -193,6 +193,56 @@ class TestSlackSendClarify:
         assert [e["text"]["text"] for e in blocks[1]["elements"]][:2] == ["short", "also short"]
 
     @pytest.mark.asyncio
+    async def test_clarify_buttons_false_sends_full_numbered_text(self):
+        from approval import clarify_gateway as cm
+        adapter = _make_adapter()
+        adapter.config.extra["clarify_buttons"] = False
+        mock_client = adapter._team_clients["T1"]
+        mock_client.chat_postMessage = AsyncMock(return_value={"ts": "9.9"})
+        long_choice = "Reschedule the visit to next Tuesday and notify the property manager " * 3
+        cm.register("cid-num", "sk-num", "Which option?", ["Keep", long_choice])
+
+        result = await adapter.send_clarify(
+            chat_id="C1", question="Which option?", choices=["Keep", long_choice],
+            clarify_id="cid-num", session_key="sk-num")
+
+        assert result.success is True
+        kwargs = mock_client.chat_postMessage.call_args[1]
+        assert not any(b.get("type") == "actions" for b in kwargs.get("blocks") or [])
+        assert f"2. {long_choice}" in kwargs["text"]
+        assert cm._entries["cid-num"].awaiting_text is True
+
+    @pytest.mark.asyncio
+    async def test_clarify_buttons_false_keeps_buttons_on_a_private_follow_up_in_the_dm(self):
+        """Work a private slash command left running asks in the asker's DM, but the question stays pending under
+        the channel's session: a number typed in the DM would start a new turn, so only a button can answer it."""
+        from types import SimpleNamespace
+
+        from approval import clarify_gateway as cm
+        from plugins.platforms.slack.adapter_slash_reply import later_reply_owner, raw_owner_bound
+        adapter = _make_adapter()
+        adapter.config.extra["clarify_buttons"] = False
+        client = adapter._team_clients["T1"]
+        client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "9.9"})
+        client.conversations_open = AsyncMock(return_value={"ok": True, "channel": {"id": "D_U1"}})
+        long_choice = "Reschedule the visit to next Tuesday and notify the property manager " * 3
+        cm.register("cid-late", "sk-channel", "Which option?", ["Keep", long_choice])
+        raw = later_reply_owner(SimpleNamespace(
+            source=SimpleNamespace(chat_id="C1", user_id="U1", scope_id="T1"), internal=True), 0)
+
+        with raw_owner_bound(raw):
+            result = await adapter.send_clarify(
+                chat_id="C1", question="Which option?", choices=["Keep", long_choice],
+                clarify_id="cid-late", session_key="sk-channel")
+
+        assert result.success is True
+        kwargs = client.chat_postMessage.call_args[1]
+        assert kwargs["channel"] == "D_U1"
+        actions = [b for b in kwargs["blocks"] if b.get("type") == "actions"]
+        assert [e["value"] for b in actions for e in b["elements"]][:2] == ["cid-late|0", "cid-late|1"]
+        assert long_choice.strip() in kwargs["blocks"][0]["text"]["text"]  # the full option, not a clipped label
+
+    @pytest.mark.asyncio
     async def test_mrkdwn_escapes_question(self):
         adapter = _make_adapter()
         mock_client = adapter._team_clients["T1"]
