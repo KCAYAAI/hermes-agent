@@ -729,6 +729,7 @@
     "gateway/platforms/base.py inspect.signature": 1,
     "gateway/run_adapters.py inspect.signature": 1,
     "gateway/run_turn_final_reconcile.py inspect.signature": 1,
+    "gateway/run_turn_progress.py inspect.signature": 2,
     "gateway/stream_consumer_transport.py inspect.signature": 1,
     "hermes_cli/default_plugins.py inspect.signature": 1,
     "hermes_cli/observability/shared_metrics_fields.py inspect.getattr_static": 1,
