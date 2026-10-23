@@ -174,10 +174,15 @@ def caption_landed(result: Any, images: list) -> bool:
     carries it (``raw_response["deferred"]``: flood control; a separate footer would repeat it), or
     went out as its URL with the caption in text (``raw_response["linked"]``).
     ``success`` means at least one photo landed, so that photo listed in ``raw_response["failed"]``
-    (``(path_or_url, error)``) took the footer with it. False when no caption carries it."""
+    (``(path_or_url, error)``) took the footer with it. False when no caption carries it.
+    KC: ``raw_response["footer"]`` (Telegram's album) is that photo's own outcome and wins over the
+    URL lists, which cannot tell two occurrences of one URL apart."""
     url = next((u for u, alt in images if getattr(alt, "runtime_footer", "")), None)
     raw = getattr(result, "raw_response", None)
     raw = raw if isinstance(raw, dict) else {}
+    own = raw.get("footer")
+    if url is not None and own in ("landed", "linked", "deferred", "failed"):
+        return own != "failed"
     if url is None or url in (raw.get("deferred") or ()) or url in (raw.get("linked") or ()):
         return url is not None
     if not getattr(result, "success", False):

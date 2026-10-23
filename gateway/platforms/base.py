@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import inspect
 import ipaddress
 import logging
@@ -93,6 +94,9 @@ def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
         os.unlink(work_path)
     return None
 _POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS = 30.0
+# (session_key, run generation, whole final reply delivered) for the task firing its post-delivery
+# callbacks. A ContextVar, not adapter state: overlapping runs of one session cannot clobber it.
+_DELIVERY_OUTCOME: contextvars.ContextVar = contextvars.ContextVar("hermes_delivery_outcome", default=None)
 # History dedup is best-effort: stay well below the Discord heartbeat watchdog and fail open.
 _HISTORY_MEDIA_LOOKUP_TIMEOUT_SECONDS = 5.0
 # Timed-out reads can't be cancelled mid-SQLite: cap the isolated threads so wedged lookups
@@ -2853,8 +2857,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Send ``(url, alt)`` images (``http(s)://`` or ``file://``) one by one (GIFs via ``send_animation``,
         local files via ``send_image_file``); override to bundle natively (Signal). Returns success when at
         least one image was delivered (a ``link_fallback`` text is not one, #160210) — the outcome the turn-level
-        delivery tracker records; every override must return it, or a media-only turn reports FAILURE (#106153)."""
-        delivered = False
+        delivery tracker records; every override must return it, or a media-only turn reports FAILURE (#106153).
+        When some images failed, the success carries ``error_kind="partial"`` (the reply is incomplete); when
+        every image went out as its link and none failed, the failure carries ``link_fallback=True``."""
+        delivered = failed = False
         for image_url, alt_text in images:
             if human_delay > 0:
                 await asyncio.sleep(human_delay)
@@ -2871,16 +2877,23 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 img_result = await sender(
                     chat_id=chat_id, **url_kw, caption=alt_text or None, metadata=metadata)
                 if not img_result.success:
+                    failed = True
                     logger.error("[%s] Failed to send image: %s", self.name, img_result.error)
                 else:
                     delivered = delivered or not img_result.link_fallback
             except Exception as img_err:
+                failed = True
                 logger.error("[%s] Error sending image: %s", self.name, img_err, exc_info=True)
         if not images:
             return SendResult(success=False, error="no images to send")
+        if delivered and failed:
+            return SendResult(success=True, error="some images failed to send", error_kind="partial")
+        # KC: every image went out as its link and none failed: not delivered media (#160210), but
+        # nothing was lost either, so the delivery recorders do not count it as an incomplete reply.
         return SendResult(
             success=delivered,
-            error=None if delivered else "all images failed to send")
+            error=None if delivered else "all images failed to send",
+            link_fallback=not delivered and not failed)
 
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None,
@@ -3351,6 +3364,21 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 except Exception:
                     logger.debug("Post-delivery callback failed", exc_info=True)
         return _chained
+
+    def last_delivery_complete(self, session_key: str, *, generation: int | None = None) -> bool | None:
+        """Whether the turn now firing its post-delivery callbacks delivered its whole final reply
+        (every send succeeded). Scoped to the firing task (a ContextVar), so overlapping runs of
+        one session never see or clear each other's outcome. None when unknown (another delivery
+        lane, another session, or a different run generation): callers keep their old behavior."""
+        entry = _DELIVERY_OUTCOME.get()
+        if entry is None or not session_key:
+            return None
+        entry_key, entry_generation, delivered = entry
+        if entry_key != session_key:
+            return None
+        if generation is not None and entry_generation is not None and int(entry_generation) != int(generation):
+            return None
+        return bool(delivered)
 
     def pop_post_delivery_callback(
         self, session_key: str, *, generation: int | None = None) -> Callable | None:
@@ -4301,6 +4329,15 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         await run_post_delivery_callback(self.pop_post_delivery_callback(
             session_key, generation=generation), _POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS)
 
+    async def _fire_post_delivery_callback_with_outcome(
+            self, session_key: str, generation: int | None, delivered: bool) -> None:
+        """Fire the turn's post-delivery slot while ``last_delivery_complete`` answers for this turn."""
+        outcome = _DELIVERY_OUTCOME.set((session_key, generation, delivered))
+        try:
+            await self._fire_post_delivery_callback(session_key, generation)
+        finally:
+            _DELIVERY_OUTCOME.reset(outcome)
+
     def _finish_session_task(self, session_key: str, interrupt_event: asyncio.Event) -> None:
         """End-of-task guard/ownership reconciliation. A late ``_pending_messages`` arrival must not
         drop: re-queue it if another task already owns the session (drain handoff), else spawn the
@@ -4328,12 +4365,22 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         """Background task that actually processes the message."""
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
+        delivery_failed = False  # any final send failed: the reply is incomplete (keeps breadcrumbs)
+        processing_ok = False  # stays False on an exception/cancel path
+        # KC: the whole reply arrived for the progress-card rule. Unlike processing_ok it does not need a
+        # delivered image: a reply whose only sends were links (``link_fallback``) lost nothing.
+        reply_complete = False
 
         def _record_delivery(result):
-            nonlocal delivery_attempted, delivery_succeeded
+            nonlocal delivery_attempted, delivery_succeeded, delivery_failed
             if result is not None:
                 delivery_attempted = True
-                delivery_succeeded = delivery_succeeded or bool(getattr(result, "success", False))
+                ok = bool(getattr(result, "success", False))
+                delivery_succeeded = delivery_succeeded or ok
+                # A partial batch (some images failed) is delivered but incomplete. A batch that sent
+                # only links (``link_fallback``) lost nothing: not a delivered image, not a loss.
+                lost = not ok and not getattr(result, "link_fallback", False)
+                delivery_failed = delivery_failed or lost or getattr(result, "error_kind", None) == "partial"
         from gateway.platforms.base_session_command import guard_under_commands  # the guard it was scheduled under
         interrupt_event = guard_under_commands(self._active_sessions.get(session_key)) or asyncio.Event()
         self._active_sessions.setdefault(session_key, interrupt_event)  # an in-flight command keeps its own
@@ -4407,6 +4454,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     record_delivery=_record_delivery)
             await self._release_turn_marker(event)
             processing_ok = delivery_succeeded if delivery_attempted else not bool(response)
+            reply_complete = (delivery_attempted or not bool(response)) and not delivery_failed
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),
@@ -4425,7 +4473,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 logger.debug("[%s] Processing queued follow-up message", self.name)
                 self._clear_session_guard(session_key)
                 await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
-                await self._fire_post_delivery_callback(session_key, generation)  # done before the follow-up starts
+                await self._fire_post_delivery_callback_with_outcome(  # done before the follow-up starts
+                    session_key, generation, reply_complete)
                 self._spawn_drain_task(pending_event, session_key, delay=delay)
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
@@ -4446,7 +4495,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it alive.
             await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
-            await self._fire_post_delivery_callback(session_key, getattr(interrupt_event, "_hermes_run_generation", None) if generation is None else generation)
+            await self._fire_post_delivery_callback_with_outcome(
+                session_key, getattr(interrupt_event, "_hermes_run_generation", None) if generation is None else generation,
+                reply_complete)
             # Callback work or a late refresh may have recreated typing — one final bounded stop.
             await self._stop_typing_refresh(event.source.chat_id, None, metadata=_typing_metadata, stop_attempts=1, event=event)
             # Flush any timer that missed the in-band drain, then reconcile ownership.

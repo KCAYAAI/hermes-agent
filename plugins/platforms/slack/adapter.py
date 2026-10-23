@@ -3287,7 +3287,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         thread_ts = self._resolve_thread_ts(None, metadata)
         CHUNK = 10
         chunks = [images[i : i + CHUNK] for i in range(0, len(images), CHUNK)]
-        delivered = partial = False
+        delivered = partial = linked = False  # linked: some image went out only as its link
         for chunk_idx, chunk in enumerate(chunks):
             if human_delay > 0 and chunk_idx > 0:
                 await asyncio.sleep(human_delay)
@@ -3300,10 +3300,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     sent = await self.send(chat_id, f"{alt_text}\n{image_url}" if alt_text else image_url,
                                            metadata=metadata)
                     partial = partial or not sent.success  # the link was all that was left of this image
+                    linked = linked or sent.success
                     retry.remove((image_url, alt_text))
-                if len(file_uploads) + len(refused) < len(chunk):
-                    partial = True  # some images could not be read and left no link (missing local file)
+                # Some images could not be read and left no link either (a missing local file).
+                chunk_partial = len(file_uploads) + len(refused) < len(chunk)
                 if not file_uploads:
+                    partial = partial or chunk_partial
                     continue
                 initial_comment = "\n".join(initial_comment_parts) if initial_comment_parts else ""
                 logger.info(
@@ -3314,16 +3316,23 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     thread_ts=thread_ts)
                 self._record_uploaded_file_thread(chat_id, thread_ts, metadata)
                 delivered = True
+                partial = partial or chunk_partial
             except Exception as e:
                 logger.warning(
                     "[Slack] Multi-image files_upload_v2 failed (chunk %d/%d), falling back to per-image: %s",
                     chunk_idx + 1, len(chunks), e, exc_info=True)
                 fallback = await super().send_multiple_images(chat_id, retry, metadata, human_delay=human_delay)
                 delivered = delivered or fallback.success
-                partial = partial or not fallback.success or fallback.error_kind == "partial"
+                # The per-image fallback resends everything this chunk still owes, so its outcome
+                # replaces the chunk's provisional collection loss (earlier chunks keep theirs).
+                # A fallback that sent only links (``link_fallback``) lost nothing (r39 review).
+                link_only = not fallback.success and fallback.link_fallback
+                linked = linked or link_only
+                partial = partial or (not fallback.success and not link_only) or fallback.error_kind == "partial"
         if delivered and partial:
             return SendResult(success=True, error="some images failed to send", error_kind="partial")
-        return SendResult(success=delivered, error=None if delivered else "all images failed to send")
+        return SendResult(success=delivered, error=None if delivered else "all images failed to send",
+                          link_fallback=not delivered and linked and not partial)
 
     def _record_uploaded_file_thread(
         self, chat_id: str, thread_ts: Optional[str], metadata: Optional[dict[str, Any]] = None
