@@ -134,7 +134,7 @@ _ENV_VAR_NAME_DENYLIST: frozenset[str] = frozenset({
     # MCP catalog trust root; package-manager wrappers may still set it in the process env.
     "HERMES_OPTIONAL_MCPS",
     # Security policy / approval-routing context — set via their dedicated controls only.
-    "HERMES_YOLO_MODE", "HERMES_ACCEPT_HOOKS", "HERMES_REDACT_SECRETS",
+    "HERMES_YOLO_MODE", "HERMES_ACCEPT_HOOKS", "HERMES_REDACT_SECRETS", "HERMES_REDACT_PHONES",
     "HERMES_INTERACTIVE", "HERMES_EXEC_ASK", "HERMES_GATEWAY_SESSION",
     "HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION",
     "HERMES_SESSION_KEY", "HERMES_SESSION_PLATFORM"}) | LAUNCH_ONLY_ENV_KEYS
@@ -2004,7 +2004,11 @@ def _load_config_impl(
         expanded = expanded if (has_user or ignored) else EmptyConfigRead(expanded)
         if not explicit:
             _note_policy("note_config_policy", (expanded.get("security") or {}).get("redact_secrets"))
+            _note_policy("note_config_phones_policy", (expanded.get("security") or {}).get("redact_phones"))
         if cache_sig is not None and backup:
+            # The cache stores its own deepcopy so load_config() callers can mutate freely while
+            # load_config_readonly() callers all see the same stable object. The env snapshot
+            # records the values this expansion was made against so later loads detect drift.
             cached_copy = copy.deepcopy(expanded)
             env_snapshot = _env_ref_snapshot(normalized)
             if managed_config:
@@ -2136,6 +2140,7 @@ def load_env() -> dict[str, str]:
 
     env = load_env_file(get_env_path())
     _note_policy("note_env_policy", env.get("HERMES_REDACT_SECRETS"))
+    _note_policy("note_env_phones_policy", env.get("HERMES_REDACT_PHONES"))
     return env
 
 
