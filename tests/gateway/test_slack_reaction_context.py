@@ -7,6 +7,7 @@ check-marks read as "nobody responded".
 
 import asyncio
 import contextlib
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -67,6 +68,7 @@ async def test_hostile_reaction_name_cannot_forge_context_structure():
 async def test_abandoned_turn_retires_eyes_on_owner_loop():
     """GC closing a suspended turn (any thread) untracks it and removes 👀 on the adapter's loop,
     as the completion hook used to before closing stopped running it."""
+    ts = f"{time.time():.6f}"  # KC: the ledger reads Slack first for a message older than ten minutes
     adapter = SlackAdapter(PlatformConfig(enabled=True, token="***"))
     adapter._app = MagicMock()
     adapter._app.client = AsyncMock()
@@ -82,13 +84,13 @@ async def test_abandoned_turn_retires_eyes_on_owner_loop():
 
     adapter._app.client.reactions_remove = AsyncMock(side_effect=remove)
     adapter._message_handler = suspend
-    adapter._track_reacting_message("", "111.222")
+    adapter._track_reacting_message("", ts)
     source = SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type="dm", user_id="U1")
-    event = MessageEvent(text="hi", message_type=MessageType.TEXT, source=source, message_id="111.222")
+    event = MessageEvent(text="hi", message_type=MessageType.TEXT, source=source, message_id=ts)
     turn = adapter._process_message_in_task(event, build_session_key(source))
     turn.send(None)
     with contextlib.suppress(RuntimeError):  # the turn's async finally may suspend while closing
         await asyncio.to_thread(turn.close)
     await asyncio.wait_for(removed.wait(), timeout=5)
-    adapter._app.client.reactions_remove.assert_awaited_once_with(channel="C1", timestamp="111.222", name="eyes")
-    assert "111.222" not in adapter._reacting_message_ids
+    adapter._app.client.reactions_remove.assert_awaited_once_with(channel="C1", timestamp=ts, name="eyes")
+    assert ts not in adapter._reacting_message_ids
