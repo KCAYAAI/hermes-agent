@@ -253,7 +253,7 @@ def reconcile_pending(*, allow_connect=True):
                 _save_compose_deliver(delivery, fence, answer, output, adapters=None, loop=None,
                                      verbose=False, execution_token=None)
                 fail_empty_response(delivery, answer)
-            if finish_completed_run(delivery, None, params['request_id'], recovered=True):
-                _lift_pause(params['job_id'], record.get('pause_recorded'))
+                if finish_completed_run(delivery, None, params['request_id'], recovered=True):
+                    _lift_pause(params['job_id'], record.get('pause_recorded'))
         except Exception:
             logging.getLogger(__name__).warning('Cron receipt recovery deferred: %s', journal, exc_info=True)
