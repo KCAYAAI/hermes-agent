@@ -141,15 +141,22 @@ def _new_root() -> Path:
     return root
 
 
-def _snapshot(plugin_dir: Path, module_name: str) -> Path:
-    """A frozen copy of *plugin_dir* for *module_name* (per home, plugin and tree), named like the original
-    (load errors key on it). Copied into a private directory and published by one rename, so a concurrent scan
-    never imports a half-written copy; a failed copy leaves nothing behind."""
+def _process_root() -> Path:
+    """This process's snapshot root, made on first use. Its setup can wait up to ``_SETUP_WAIT_SECONDS`` on
+    another process's setup lock, so a scan makes it BEFORE it publishes a pending tree import (KC): a scan
+    that meets the pending import then waits only on the plugin's own import, never on this setup."""
     global _snapshot_root
     with _snapshot_lock:
         if _snapshot_root is None:
             _snapshot_root = _new_root()
-    target = _snapshot_root / module_name / plugin_dir.name
+        return _snapshot_root
+
+
+def _snapshot(plugin_dir: Path, module_name: str) -> Path:
+    """A frozen copy of *plugin_dir* for *module_name* (per home, plugin and tree), named like the original
+    (load errors key on it). Copied into a private directory and published by one rename, so a concurrent scan
+    never imports a half-written copy; a failed copy leaves nothing behind."""
+    target = _process_root() / module_name / plugin_dir.name
     if target.is_dir():
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -199,6 +206,14 @@ def import_into_layer(plugin_dir: Path, source: str, base_name: str) -> None:
     layer = P._REGISTRATION_TARGET.get()
     fingerprint = tree_fingerprint(plugin_dir)
     module_name = f"{base_name}_{fingerprint}"
+    live = layer.trees.get(base_name)
+    if live is None or live[0] != fingerprint:
+        try:
+            _process_root()  # KC: before the pending import is visible (see _process_root)
+        except OSError as exc:  # no snapshot root: keep serving the previous version, as a failed copy does
+            logger.warning("Could not stage provider plugin %s: %s", plugin_dir.name, exc)
+            layer.errors[plugin_dir.name] = f"{type(exc).__name__}: {exc}"
+            return
     with _in_flight_lock:  # guards the table only; never held across an import or a wait
         live = layer.trees.get(base_name)
         if live is not None and live[0] == fingerprint:
@@ -228,7 +243,8 @@ _in_flight: dict[str, tuple[threading.Event, int]] = {}
 _in_flight_lock = threading.Lock()
 # How long a scan waits for another thread's import of the same tree. Plugin imports take well under a
 # second; the bound only matters in the lock-order cycle described in :func:`import_into_layer`.
-_IMPORT_WAIT_SECONDS = 10.0
+# KC: 20 s, as live had; a slow first import on a busy host must not send the second lookup on without it.
+_IMPORT_WAIT_SECONDS = 20.0
 # Versioned module name -> (its package, the staging layer its completed import registered). The package
 # stays in ``sys.modules`` once loaded, so a tree that comes back is replayed from here, not re-imported.
 _completed: dict[str, tuple[object, object]] = {}
