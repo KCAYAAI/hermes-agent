@@ -1070,7 +1070,8 @@ def _canonicalize_api_tool_calls(api_messages) -> None:
                 try:
                     args = _canonicalize_tool_call_arguments(fn["arguments"])
                 except Exception:
-                    args = _repair_tool_call_arguments(fn["arguments"], fn.get("name", "?"))
+                    # Broken streamed arguments can be in history now (per-id validation): keep their text out of the log.
+                    args = _repair_tool_call_arguments(fn["arguments"], fn.get("name", "?"), log_arguments=False)
                 # Copy-on-write as defense in depth: callers may pass shallow copies, and
                 # writing into a shared tc["function"] rewrote the stored turn with "{}"
                 # on the unrepairable path (#80498).
