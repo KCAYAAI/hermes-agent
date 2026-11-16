@@ -20,7 +20,7 @@ from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
 from agent.served_model import install_llm_response_hook
 from hermes_cli.timeouts import get_provider_request_timeout
 from hermes_cli.auth_xai import apply_xai_grok_proxy_headers
-from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
+from agent.message_sanitization import coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
 from agent.cache_bounds import publish_lru
 from agent.agent_init_session import agent_interface
@@ -288,13 +288,12 @@ def sanitize_tool_call_arguments(
             # format) and insert a duplicate stub that itself becomes an orphan (#58168).
             tool_call_id = _ra().AIAgent._get_tool_call_id_static(tool_call) or None
             function_name = function.get("name", "?")
-            # Log the FULL (bounded) argument string: we are about to overwrite the only copy, which
-            # may hold real user content from a truncated write_file/patch.
+            # KC: tool name and length only. The arguments can hold real user content from a broken
+            # write_file/patch, and streamed arguments stay out of the log.
             log.warning(
                 "Corrupted tool_call arguments repaired before request "
-                "(session=%s, message_index=%s, tool_call_id=%s, function=%s, "
-                "original_arguments=%r)", session_id or "-", message_index, tool_call_id or "-",
-                function_name, arguments[:_FULL_ARGS_LOG_BOUND],
+                "(session=%s, message_index=%s, tool_call_id=%s, function=%s, %d characters)",
+                session_id or "-", message_index, tool_call_id or "-", function_name, len(arguments),
             )
             function["arguments"] = "{}"
             # The persisted row for a stamped dict still holds the corrupted args; pop the
