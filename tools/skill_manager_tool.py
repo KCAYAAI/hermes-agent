@@ -847,6 +847,9 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
         # health: allow PLC0415 -- loads the prompt stack, needed only after a write
         from agent.prompt_builder import clear_skills_system_prompt_cache
         clear_skills_system_prompt_cache(clear_snapshot=True)
+    with suppress(Exception):  # the writer's next skill_view must see its own change at once
+        from tools.skills_tool import clear_skill_lookup_index
+        clear_skill_lookup_index()
     return lambda: _publish_success(
         action, name, result, file_path=file_path, absorbed_into=absorbed_into, task_id=task_id,
         session_id=session_id, before=ledger_before, after=after)
