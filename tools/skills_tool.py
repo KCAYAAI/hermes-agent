@@ -5,9 +5,13 @@ scripts/. `skills_list` returns name/description only; `skill_view` returns full
 linked files. Sibling modules (skills_tool_setup / _plugin / _dedup) re-export here."""
 
 import contextvars
+import errno
 import json
 import logging
 import os
+import stat
+import string
+import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -48,6 +52,7 @@ _SIGNATURE_MAX_DEPTH = 6
 def clear_skills_cache() -> None:
     """Drop the scanned catalog so the next listing re-scans (explicit reloads must not wait out the TTL)."""
     _SKILLS_CACHE.clear()
+    clear_skill_lookup_index()
 
 
 def _walk_dir_tree_signature(
@@ -541,14 +546,544 @@ def _is_package_owned_markdown(path: Path, search_root: Path) -> bool:
     )
 
 
+# Per-process skill lookup index, one per real directory: {realpath(search dir): _LookupIndex}. A
+# lookup used to parse every SKILL.md frontmatter and rglob the whole tree (backups, .git) per
+# skill_view call. Keyed by the real directory and holding relative paths, so the profiles whose
+# skills dir is a link to one shared tree share one index. Valid while the lookup signature and
+# every indexed SKILL.md's (mtime_ns, size) hold; the TTL bounds what neither sees (flat .md files
+# inside excluded dirs such as .curator_backups, anything below signature depth).
+#
+# No tree walk on the request path. One gateway process serves every profile, and every profile's
+# skills dir is the same tree, so all skill_view calls meet here. A walk makes thousands of system
+# calls and each one gives up the GIL; with any CPU-bound thread in the process every call waits a
+# switch interval to get it back, so a check that takes 25 ms alone took 25 s in the gateway and a
+# build 90 s. Walking on the request path (r45: twice per call, the second under one global lock,
+# and every waiter walked again) became a queue in which calls timed out at 420 s. So:
+#   - a lookup answers from the published index without walking. Each file it matches is checked on
+#     disk (it must still exist and not be a directory now; a flat file must not sit below a folder
+#     that became a link; a SKILL.md matched only by its frontmatter name and since changed is read
+#     again), which costs a few system calls;
+#   - one walk at a time per real directory refreshes the index: in a background thread when a
+#     lookup finds the index older than _LOOKUP_TRUST_SECONDS, retired by a clear, or past the TTL;
+#     the lookup does not wait for it. Refreshes start only when a lookup arrives;
+#   - a lookup that finds nothing, whose match failed a check, or whose index a clear retired, waits
+#     for a walk that started after it began (waiters share walks: at most the running one and the
+#     next) and looks once more. So an added, moved, renamed or deleted skill, and anything a
+#     skill_manage write changed, is seen on the next call. A change made OUTSIDE skill_manage that
+#     only adds a holder to a name that still resolves (a new extra copy, two skills swapping names)
+#     is seen once a refresh lands (owner decision 2026-12-09);
+#   - clear_skill_lookup_index() (every skill_manage write, explicit reloads) never waits: it bumps a
+#     generation, and the next lookup on that directory waits for one shared rebuild.
+_SKILL_LOOKUP_INDEX: dict = {}  # insertion order is build order: the first key is the oldest build
+_LOOKUP_INDEX_MAX_DIRS = 64
+_LOOKUP_TRUST_SECONDS = 1.0
+_SKILL_LOOKUP_LOCK = threading.Lock()  # the two maps and the generation only; never held across a walk
+_SKILL_LOOKUP_REFRESH: dict = {}  # realpath -> _RootRefresh
+_LOOKUP_GENERATION = 0  # bumped by every clear; a lookup that finds an older generation's index waits for a fresh walk
+_GLOB_CHARS = frozenset("*?[]")
+_ASCII_SWAP = str.maketrans(string.ascii_lowercase + string.ascii_uppercase,
+                            string.ascii_uppercase + string.ascii_lowercase)
+
+
+class _LookupIndex:
+    """One directory's lookup maps plus when it was built and last confirmed. Only ``checked_from`` ever
+    changes, forward only, by the thread holding the directory's lock, so a reader that took the index
+    from the map sees the maps and their freshness together."""
+
+    __slots__ = ("built_at", "by_filename", "by_folder", "by_frontmatter", "checked_from", "generation",
+                 "linked_dirs", "plain", "root_skill", "signature", "skill_mds", "stats")
+
+    def __init__(self, signature, stats, built_at, skill_mds, root_skill, by_folder, by_frontmatter,
+                 by_filename, linked_dirs, plain, generation, checked_from):
+        self.signature: list = signature
+        self.stats: list = stats
+        self.built_at: float = built_at  # monotonic end of the build: the TTL runs from here
+        self.skill_mds: list = skill_mds  # relative SKILL.md paths in iter_skill_index_files order
+        self.root_skill: Optional[int] = root_skill  # the search dir's own SKILL.md (caller's dir name)
+        self.by_folder: dict = by_folder
+        self.by_frontmatter: dict = by_frontmatter
+        self.by_filename: dict = by_filename  # normcase(<file>.md) -> [(relative path, normcased parts)]
+        self.linked_dirs: frozenset = linked_dirs  # normcased names of symlinks to directories in the tree
+        self.plain: bool = plain  # every directory could be listed and matches names by exact case
+        self.generation: int = generation  # _LOOKUP_GENERATION when the build started
+        self.checked_from: float = checked_from  # monotonic START of the last build or check that confirmed it
+
+
+class _RootRefresh:
+    """One real directory's refresh: at most one walk runs at a time. ``done_from`` is the start time
+    of the last walk that finished without error, so a waiter can tell whether it covers its lookup."""
+
+    __slots__ = ("cond", "done_from", "finished", "running")
+
+    def __init__(self):
+        self.cond = threading.Condition(threading.Lock())
+        self.running = False
+        self.done_from = float("-inf")
+        self.finished = 0  # walks ended, with or without error
+
+
+def clear_skill_lookup_index() -> None:
+    """Retire every lookup index (after a skill_manage write or an explicit reload): the next lookup
+    asks for a rebuild, and only a walk that starts after this call counts as fresh. Never waits on a
+    running walk."""
+    global _LOOKUP_GENERATION
+    with _SKILL_LOOKUP_LOCK:
+        _LOOKUP_GENERATION += 1
+
+
+def _skill_md_stats(root: str, relative_paths) -> list:
+    """Upstream's SKILL.md stamp per path: inode and ctime too, so an atomic same-size replacement
+    that keeps the mtime still reads as a change."""
+    out = []
+    for rel in relative_paths:
+        try:
+            s = os.stat(os.path.join(root, rel))
+            out.append((s.st_mtime_ns, s.st_size, s.st_ino, s.st_ctime_ns))
+        except OSError:
+            out.append(None)
+    return out
+
+
+def _folds_case(directory: str, names) -> bool:
+    """True when *directory* matches names without regard to case (a casefold directory, a
+    case-insensitive mount). The literal glob then finds Foo.md for foo; the index, keyed by the
+    exact name, would not. Probed with an ASCII-only case change of one entry name: every folding
+    filesystem folds ASCII, while a non-ASCII letter may have no partner it folds to. A directory
+    whose names have cased letters but no ASCII one cannot be probed and counts as folding.
+    Undecodable filenames are opaque on non-strict Linux casefold filesystems: their negative
+    probes say nothing about how valid filenames in that directory match."""
+    try:
+        for name in names:
+            name.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return True
+    unsure = False
+    for name in names:
+        other = name.translate(_ASCII_SWAP)
+        if other != name:
+            # Both spellings as entries means names differ by case here: not folding.
+            if other in names:
+                return False
+            try:
+                os.lstat(os.path.join(directory, other))
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG:
+                    raise  # the caller's shorter spelling may work
+                return True  # inconclusive: retain the original glob
+            return True
+        unsure = unsure or name.swapcase() != name
+    return unsure
+
+
+def _tree_links(root) -> tuple:
+    """``(names of the symlinks to directories, plain)`` for the real directories under *root*, the
+    ones rglob walks. *plain* is False when a directory could not be listed or folds case. The glob
+    finds a file through a symlinked directory named in its pattern, inside a directory it may enter
+    but not list, and under another case in a case-folding directory; the index walk sees none of
+    these, so lookups that could differ keep the real glob."""
+    linked, plain, stack = set(), True, [str(root)]
+    while stack:
+        directory = stack.pop()
+        names = set()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    names.add(entry.name)
+                    try:
+                        if entry.is_symlink():
+                            if entry.is_dir():
+                                linked.add(os.path.normcase(entry.name))
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError as exc:
+                        if exc.errno == errno.ENAMETOOLONG:
+                            raise
+                        plain = False
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                raise  # canonical spelling can be longer than the caller's usable alias
+            plain = False
+        if plain and _folds_case(directory, names):
+            plain = False
+    return frozenset(linked), plain
+
+
+def _lookup_signature(key: str) -> list:
+    """The catalog signature plus what a lookup also depends on. Upstream's entries are
+    ``(relative dir, SKILL.md stamp, child dir names)``, keyed on SKILL.md so non-skill churn settles;
+    a lookup also finds flat ``<name>.md`` files and does not walk into linked directories, so:
+
+    - every directory below the root adds its own mtime: a flat file added, removed or renamed there,
+      or a folder swapped for a link, moves it;
+    - the root keeps its SKILL.md stamp next to its ``.md`` files and symlinks by name, instead of its
+      mtime: every skill load rewrites ``<root>/.usage.json``, and an index dropped on every load would
+      cost more than the walk it replaces.
+
+    The root slot is None when the root cannot be listed (``_indexed_skill_matches`` then keeps the walk)."""
+    signature: list = []
+    _dir_tree_signature(key, signature)
+    if signature:
+        try:
+            with os.scandir(key) as entries:
+                names = tuple(sorted((e.name, e.is_symlink()) for e in entries
+                                     if e.name.endswith(".md") or e.is_symlink()))
+        except OSError:
+            names = None
+        root_rel, root_stamp, root_children = signature[0]
+        signature[0] = (root_rel, None if names is None else (root_stamp, names), root_children)
+        for i in range(1, len(signature)):
+            try:
+                mtime = os.stat(os.path.join(key, signature[i][0])).st_mtime_ns
+            except OSError:
+                mtime = None
+            signature[i] = (*signature[i], mtime)
+    return signature
+
+
+def _frontmatter_name(skill_md) -> Optional[str]:
+    """The frontmatter ``name`` of a regular SKILL.md, else None. Opened without blocking and
+    checked on the open file: a FIFO or a device in its place must not hang the build, which a
+    lookup can be waiting on. Any failure to read means no name, as in ``_safe_frontmatter``."""
+    content, fd = None, None
+    try:
+        fd = os.open(skill_md, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.set_blocking(fd, True)
+            # The outer finally owns fd, even if text-wrapper construction fails.
+            with open(fd, encoding="utf-8-sig", errors="replace", closefd=False) as handle:
+                content = handle.read()
+    except Exception as exc:
+        content = None  # a read or wrapper-close failure invalidates the entire read
+        if isinstance(exc, OSError) and exc.errno == errno.ENAMETOOLONG:
+            raise  # the index must fall back rather than cache an omitted alias
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)  # once only: an error can still mean this fd was released
+            except OSError:
+                content = None
+    if content is None:
+        return None
+    frontmatter = _safe_frontmatter(content=content)
+    name = frontmatter.get("name") if isinstance(frontmatter, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def _build_lookup_index(key: str) -> _LookupIndex:
+    """Signature and stats first, then read: a write racing the build shows as a change next call.
+    The TTL runs from the end of the build, so a slow build is not stale the moment it is done. The
+    generation and start time are taken before anything is read, so a clear or a change during the
+    build always wins over what the build saw."""
+    from agent.skill_utils import iter_skill_index_files
+    generation, started = _LOOKUP_GENERATION, time.monotonic()
+    root = Path(key)
+    signature = _lookup_signature(key)
+    skill_mds = [os.path.relpath(smd, key) for smd in iter_skill_index_files(root, "SKILL.md")]
+    stats = _skill_md_stats(key, skill_mds)
+    root_skill = None
+    by_folder: dict = {}
+    by_frontmatter: dict = {}
+    for i, rel in enumerate(skill_mds):
+        folder = os.path.dirname(rel)
+        if folder:
+            by_folder.setdefault(os.path.basename(folder), []).append(i)
+        else:
+            root_skill = i
+        if (fm_name := _frontmatter_name(os.path.join(key, rel))) is not None:
+            by_frontmatter.setdefault(fm_name, []).append(i)
+    # Same unpruned walk as today's rglob("<name>.md"), once per build; filters run per lookup.
+    by_filename: dict = {}
+    for md in root.rglob("*.md"):
+        parts = md.relative_to(root).parts
+        normed = tuple(os.path.normcase(part) for part in parts)
+        by_filename.setdefault(normed[-1], []).append((os.path.join(*parts), normed))
+    linked_dirs, plain = _tree_links(key)
+    return _LookupIndex(signature, stats, time.monotonic(), skill_mds, root_skill, by_folder, by_frontmatter,
+                        by_filename, linked_dirs, plain, generation, started)
+
+
+def _index_is_current(key: str, index: _LookupIndex) -> bool:
+    """The tree walk: True while the lookup signature and every indexed SKILL.md stamp still match."""
+    return _lookup_signature(key) == index.signature and _skill_md_stats(key, index.skill_mds) == index.stats
+
+
+def _index_fresh(index: Optional[_LookupIndex], floor: float) -> bool:
+    """True when no refresh is due: *index* was built in the current generation (no clear since its
+    build started), is younger than the TTL, and a walk that started at or after *floor* confirmed it."""
+    return (index is not None and index.generation == _LOOKUP_GENERATION
+            and time.monotonic() - index.built_at < _SKILLS_CACHE_TTL_SECONDS
+            and index.checked_from >= floor)
+
+
+def _refresh_state(key: str) -> _RootRefresh:
+    with _SKILL_LOOKUP_LOCK:
+        state = _SKILL_LOOKUP_REFRESH.get(key)
+        if state is None:
+            while len(_SKILL_LOOKUP_REFRESH) >= _LOOKUP_INDEX_MAX_DIRS:
+                # A dropped state whose walk still runs only allows one extra concurrent walk of that dir.
+                del _SKILL_LOOKUP_REFRESH[next(iter(_SKILL_LOOKUP_REFRESH))]
+            state = _SKILL_LOOKUP_REFRESH[key] = _RootRefresh()
+        return state
+
+
+def _publish_lookup_index(key: str, index: _LookupIndex) -> None:
+    """Publish *index* unless a walk that started later already published one (walks of one directory
+    overlap only after its refresh state was evicted). One built before a clear is still published: its
+    old generation makes the next lookup that uses it look again on a fresh walk."""
+    with _SKILL_LOOKUP_LOCK:
+        current = _SKILL_LOOKUP_INDEX.get(key)
+        if current is not None and current.checked_from > index.checked_from:
+            return
+        _SKILL_LOOKUP_INDEX.pop(key, None)
+        while len(_SKILL_LOOKUP_INDEX) >= _LOOKUP_INDEX_MAX_DIRS:
+            del _SKILL_LOOKUP_INDEX[next(iter(_SKILL_LOOKUP_INDEX))]
+        _SKILL_LOOKUP_INDEX[key] = index
+
+
+def _confirm_or_build(key: str) -> None:
+    """The walk: confirm the published index (its ``checked_from`` moves to when this walk started)
+    or publish a fresh build. Only the thread that set ``running`` on the directory's refresh calls it.
+    A canonical path too long for the OS drops the index, so lookups take the caller's walk."""
+    index = _SKILL_LOOKUP_INDEX.get(key)
+    generation, started = _LOOKUP_GENERATION, time.monotonic()
+    try:
+        if (index is not None and index.generation == generation
+                and started - index.built_at < _SKILLS_CACHE_TTL_SECONDS and _index_is_current(key, index)):
+            index.checked_from = max(index.checked_from, started)
+            return
+        _publish_lookup_index(key, _build_lookup_index(key))
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        with _SKILL_LOOKUP_LOCK:  # a shorter caller spelling can still work: publish nothing
+            _SKILL_LOOKUP_INDEX.pop(key, None)
+
+
+def _run_refresh(key: str, state: _RootRefresh) -> None:
+    """Run one walk for *state* (whose ``running`` this thread set) and wake its waiters. A failed walk
+    does not count as done, so a waiter starts its own walk and sees the error itself."""
+    started = time.monotonic()
+    ok = False
+    try:
+        _confirm_or_build(key)
+        ok = True
+    finally:
+        with state.cond:
+            state.running = False
+            state.finished += 1
+            if ok:
+                state.done_from = max(state.done_from, started)
+            state.cond.notify_all()
+
+
+def _refresh_quietly(key: str, state: _RootRefresh) -> None:
+    try:
+        _run_refresh(key, state)
+    except Exception:
+        logger.debug("Background skill lookup refresh of %s failed", key, exc_info=True)
+
+
+def _refresh_in_background(key: str) -> None:
+    """Start a walk of *key* in a daemon thread unless one is already running. Never waits."""
+    state = _refresh_state(key)
+    with state.cond:
+        if state.running:
+            return
+        state.running = True
+    try:
+        # Path work only, but carry the caller's context so nothing scoped reads another profile's.
+        threading.Thread(target=contextvars.copy_context().run, args=(_refresh_quietly, key, state),
+                         name="skill-lookup-refresh", daemon=True).start()
+    except Exception:
+        logger.debug("Could not start a skill lookup refresh of %s", key, exc_info=True)
+        with state.cond:
+            state.running = False
+            state.cond.notify_all()
+
+
+def _refresh_and_wait(key: str, since: Optional[float]) -> None:
+    """Return once a walk of *key* that started at or after *since* has finished, or (*since* None, a
+    cold start) once an index is published or any walk this caller waited on has ended. Waiters share
+    walks: a caller runs one itself only when none is running, so however many wait, each waits for
+    at most the running walk and the one after it."""
+    state = _refresh_state(key)
+    with state.cond:
+        seen = state.finished
+        while not (state.done_from >= since if since is not None
+                   else key in _SKILL_LOOKUP_INDEX or state.finished != seen):
+            if not state.running:
+                state.running = True
+                break
+            state.cond.wait()
+        else:
+            return
+    _run_refresh(key, state)
+
+
+def _lookup_index(search_dir: Path, checked: Optional[dict] = None, since: Optional[float] = None,
+                  report: Optional[dict] = None) -> Optional[_LookupIndex]:
+    """The published index of *search_dir*'s real directory. Without *since* it answers at once and
+    starts a background refresh when one is due; with *since*, or when no index exists yet, it waits
+    for a walk that started at or after then. *checked* holds the indexes one lookup already took, so
+    two search dirs that are the same directory are looked at once. *report* gets ``trusted`` when
+    the index answered without a walk that started during this call, and ``stale`` when a clear has
+    retired it: only then can a not-found, a vanished match or any answer of a retired index be stale
+    (``_collect_skill_candidates`` looks once more with *since*)."""
+    key = os.path.realpath(search_dir)
+    if checked is not None and key in checked:
+        return checked[key]
+    began = time.monotonic()
+    index = _SKILL_LOOKUP_INDEX.get(key)
+    if since is not None or index is None:
+        _refresh_and_wait(key, since)
+        index = _SKILL_LOOKUP_INDEX.get(key)
+    elif not _index_fresh(index, began - _LOOKUP_TRUST_SECONDS):
+        _refresh_in_background(key)
+    if report is not None and index is not None and index.checked_from < began:
+        report["trusted"] = True
+        if index.generation != _LOOKUP_GENERATION:
+            # A clear (a skill_manage write) retired it after it was built: what it says, hit or miss,
+            # is not an answer until a walk that started after this call confirms it.
+            report["stale"] = True
+    if checked is not None:
+        checked[key] = index
+    return index
+
+
+def _still_walked(skill_md: Path, search_dir: Path) -> bool:
+    """False when *skill_md* now sits in a support dir (references, templates, ...) of a directory
+    that holds a SKILL.md: the catalog walk skips those. A directory below the signature depth can
+    gain a SKILL.md without the index noticing, so this rule is read from disk for every cached hit."""
+    from agent.skill_utils import SKILL_SUPPORT_DIRS
+    try:
+        parts = skill_md.parent.relative_to(search_dir).parts
+    except ValueError:
+        return True
+    at = search_dir
+    for part in parts:
+        if part in SKILL_SUPPORT_DIRS:
+            owner = at / "SKILL.md"
+            if os.path.lexists(owner) and not os.path.isdir(owner):
+                return False
+        at = at / part
+    return True
+
+
+def _below_a_link(search_dir: Path, rel: str, named: int = 1) -> bool:
+    """True when a folder that the flat-file glob crosses recursively, between *search_dir* and the
+    indexed file *rel*, is now a link: the glob does not descend through one, so such a file was
+    listed before its folder was swapped for a link. The last *named* parts of *rel* are the ones a
+    qualified pattern names (``cat/doc`` names ``cat`` and ``doc.md``); the glob follows a link there."""
+    parts = PurePosixPath(rel).parts[:-named]
+    return any(os.path.islink(search_dir.joinpath(*parts[:k])) for k in range(1, len(parts) + 1))
+
+
+def _owned_when_indexed(rel: str, skill_dirs: set) -> bool:
+    """True when the flat file *rel* was not a candidate when the index was built: a folder above it
+    held a SKILL.md then (package-owned markdown, which includes a skill's support dirs). Decided from
+    the index, not the disk: a vanished file whose folder gained a SKILL.md since was a candidate."""
+    parts = PurePosixPath(rel).parts
+    return any("/".join(parts[:k]) in skill_dirs for k in range(1, len(parts)))
+
+
+def _indexed_skill_matches(search_dir: Path, name: str, checked: Optional[dict] = None,
+                           since: Optional[float] = None, report: Optional[dict] = None):
+    """``(skill_mds, flat_mds)`` exactly as the tree walk and ``rglob(f"{name}.md")`` find them, or
+    None when *name* holds glob characters or odd segments (those keep today's walk)."""
+    parts = name.split("/")
+    if _GLOB_CHARS.intersection(name) or "\\" in name or any(p in ("", ".", "..") for p in parts):
+        return None
+    index = _lookup_index(search_dir, checked, since, report)
+    if index is None or not index.signature or index.signature[0][1] is None:
+        # The caller may reach an open-directory alias whose canonical parents are inaccessible.
+        # An unreadable canonical root is not evidence that its caller-spelled tree is empty.
+        return None
+    if index.linked_dirs and len(os.fsencode(os.path.realpath(search_dir))) > len(os.fsencode(search_dir)):
+        # The catalog follows directory links but the flat-file walk does not. A canonical
+        # walk can silently skip a too-long path inside one: only the shorter caller walk
+        # can decide which frontmatter aliases exist in that subtree.
+        return None
+    hits = {*index.by_folder.get(name, ()), *index.by_frontmatter.get(name, ())}
+    if index.root_skill is not None and search_dir.name == name:
+        hits.add(index.root_skill)
+    hits = sorted(hits)
+    if any(os.path.islink(search_dir / index.skill_mds[i])
+           and (search_dir / index.skill_mds[i]).parent.name != name for i in hits):
+        # A canonical-root read can follow a final-file link that exceeds the caller path's
+        # symlink budget. Let the original walk decide frontmatter-only hits on such files.
+        return None
+    want = tuple(os.path.normcase(p) for p in parts[:-1]) + (os.path.normcase(parts[-1] + ".md"),)
+    # lexists per hit, as the literal glob does: a file deleted where the signature cannot see it, or
+    # one in a directory that can be listed but not entered, is not a candidate.
+    named = [rel for rel, normed in index.by_filename.get(want[-1], ()) if normed[-len(want):] == want]
+    flat, stale, skill_dirs = [], False, None
+    for rel in named:
+        md = search_dir / rel
+        if os.path.lexists(md) and not _below_a_link(search_dir, rel, len(want)):
+            flat.append(md)
+        elif md.name != "SKILL.md":
+            if skill_dirs is None:
+                skill_dirs = {PurePosixPath(r).parent.as_posix() for r in index.skill_mds}
+            if not _owned_when_indexed(rel, skill_dirs):
+                stale = True  # a file the caller offered vanished, or a folder above it became a link
+    if not index.plain or (len(parts) > 1 and (len(flat) > 1 or index.linked_dirs.intersection(want[:-1]))):
+        # A qualified pattern is matched under each directory in walk order, the index lists files in
+        # the order their own directory is walked: with several copies only the real glob has today's
+        # order. The glob also follows a symlinked directory named in the pattern, finds a file in a
+        # directory it cannot list, and matches under another case in a case-folding directory; the
+        # index walk sees none of these.
+        flat = list(search_dir.rglob(f"{name}.md"))
+    skill_mds = []
+    for i in hits:
+        rel = index.skill_mds[i]
+        smd = search_dir / rel
+        try:
+            mode = os.lstat(smd).st_mode
+        except OSError:  # gone (os.path.lexists semantics)
+            stale = True
+            continue
+        if stat.S_ISDIR(mode) or (stat.S_ISLNK(mode) and os.path.isdir(smd)):
+            # replaced by a directory or a link to one: the walk does not list it as a skill file
+            stale = True
+            continue
+        by_folder = search_dir.name == name if i == index.root_skill else os.path.basename(os.path.dirname(rel)) == name
+        if (not by_folder and _skill_md_stats(str(search_dir), [rel]) != [index.stats[i]]
+                and _frontmatter_name(str(smd)) != name):
+            stale = True  # matched only by a frontmatter name it no longer has
+            continue
+        if _still_walked(smd, search_dir):
+            skill_mds.append(smd)
+    if stale and report is not None:
+        report["stale"] = True
+    return skill_mds, flat
+
+
 def _collect_skill_candidates(name, local_category_name, all_dirs):
     """ALL (skill_dir, skill_md) candidates across every dir and lookup strategy (direct path,
     recursive by dir / frontmatter name, legacy flat <name>.md), deduped by resolved path.
     Every copy is returned so the caller resolves them via ``agent.skill_utils.pick_skill_candidate``
-    (cross-tier precedence; a same-tier tie of different skills is refused, never guessed)."""
+    (cross-tier precedence; a same-tier tie of different skills is refused, never guessed).
+
+    A pass served from an index that no walk confirmed during this call (see _LOOKUP_TRUST_SECONDS)
+    is redone once against walks that start after this call began when it found nothing, when a file
+    it matched failed its check, or when a clear retired the index: a skill added, moved, renamed or
+    deleted since the last walk, and any skill_manage write, is then seen on the next call."""
+    began, report = time.monotonic(), {}
+    candidates = _collect_skill_candidates_pass(name, local_category_name, all_dirs, report=report)
+    if report.get("trusted") and (not candidates or report.get("stale")):
+        candidates = _collect_skill_candidates_pass(name, local_category_name, all_dirs, since=began)
+    return candidates
+
+
+def _collect_skill_candidates_pass(name, local_category_name, all_dirs, *, since: Optional[float] = None,
+                                   report: Optional[dict] = None):
+    """One pass of ``_collect_skill_candidates``; *since* and *report* pass through to ``_lookup_index``."""
     from agent.skill_utils import iter_skill_index_files
     candidates: list[tuple[Optional[Path], Path]] = []
     seen_md: set = set()
+    checked: dict = {}  # lookup indexes already taken for this call, by real directory
 
     def _record(sd: Optional[Path], smd: Path) -> None:
         key = smd
@@ -571,13 +1106,18 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
             _record_direct(search_dir / direct, search_dir)
         # Recursive by directory name plus frontmatter `name:` — skills_list()
         # exposes the frontmatter name, so skill_view(name) must accept it too.
-        for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-            if (found_skill_md.parent.name == name
-                    or _safe_frontmatter(found_skill_md).get("name") == name):
-                _record(found_skill_md.parent, found_skill_md)
+        if (indexed := _indexed_skill_matches(search_dir, name, checked, since, report)) is not None:
+            skill_hits, flat_hits = indexed
+        else:
+            skill_hits = [
+                smd for smd in iter_skill_index_files(search_dir, "SKILL.md")
+                if smd.parent.name == name or _safe_frontmatter(smd).get("name") == name]
+            flat_hits = search_dir.rglob(f"{name}.md")
+        for found_skill_md in skill_hits:
+            _record(found_skill_md.parent, found_skill_md)
         # Legacy flat <name>.md anywhere under the dir. Markdown owned by an ancestor
         # directory skill loads through file_path and must not shadow a real skill.
-        for found_md in search_dir.rglob(f"{name}.md"):
+        for found_md in flat_hits:
             if (found_md.name != "SKILL.md" and not _is_skill_support_path(found_md)
                     and not _is_package_owned_markdown(found_md, search_dir)):
                 _record(None, found_md)
