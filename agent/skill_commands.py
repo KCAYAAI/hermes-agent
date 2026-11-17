@@ -228,7 +228,7 @@ def revoked_command_notices() -> dict[str, str]:
             for row in _skill_catalog(skip_disabled=True, include_hidden=True) if not row["revoked"]}
     notices: dict[str, str] = {}
     for path, notice in revoked.items():
-        for name in (path.name, _declared_skill_name(path / "SKILL.md")):
+        for name in (path.name, _declared_skill_name(path / "SKILL.md", stat_cache=False)):
             if (slug := slugify_skill_name(str(name or ""))) and slug not in live:
                 notices.setdefault(f"/{slug}", notice)
     return notices
@@ -1117,18 +1117,13 @@ def resolve_auto_load_skills(user_config: dict | None = None) -> list[str]:
 
 
 def warm_auto_load_lookup() -> None:
-    """Gateway boot: parse the skill names an auto-load lookup compares, for the launch profile. Fills only the
-    content-digest memo (``skills_tool._memo_parse``) and the declared-name stat cache. Every lookup still checks
-    each file: one ``os.stat`` answers only for a file on a local POSIX filesystem (ext4, xfs, btrfs, zfs, tmpfs,
-    overlay, apfs, hfs, ufs) whose (dev, ino, mtime, ctime, size) is unchanged and last changed over 2 s ago;
-    anything else (an edit, a recent change, Windows, FAT/exFAT, NFS/SMB/FUSE or an unknown filesystem) is read
-    again, so an edit shows up on the next chat. Loads no skill and records no use."""
+    """Gateway boot: build the lookup index an auto-load lookup answers from, for the launch profile (KC: lookups
+    use ``skills_tool._LookupIndex``, not the parse memo upstream fills here). A match is still checked on disk,
+    so an edit shows up on the next chat. Loads no skill and records no use."""
     if not can_read_skills() or not resolve_auto_load_skills():
         return
-    from agent.skill_utils import iter_skill_index_files
-    from tools.skills_tool import _declared_skill_name, _skills_dir
-    for skill_md in iter_skill_index_files(_skills_dir(), "SKILL.md"):
-        _declared_skill_name(skill_md)
+    from tools.skills_tool import _lookup_index, _skills_dir
+    _lookup_index(_skills_dir())
 
 
 def build_auto_load_prompt(
