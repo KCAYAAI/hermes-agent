@@ -133,6 +133,14 @@ class SQLiteRoutingRepository:
     def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "") -> set[str]:
         now = time.time()
         routes = [(k, v) for k, v in entries.items() if k and v]
+        # KC: live's input contract. A non-string route, or one a lone surrogate makes unencodable,
+        # fails the whole save before the writer mutex, as the per-row binds failed it, instead of
+        # travelling as a JSON escape and committing an undecodable row.
+        for key, value in routes:
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise TypeError(f"routing entries must map str -> JSON str, got {type(key).__name__} -> "
+                                f"{type(value).__name__}")
+            key.encode('utf-8'), value.encode('utf-8')  # UnicodeEncodeError on a lone surrogate
         # Every payload is serialised before the write starts: the transaction below is a fixed
         # handful of set statements per _SAVE_BATCH routes and fetches no route into Python.
         batches = route_save_batches(routes, _SAVE_BATCH)
