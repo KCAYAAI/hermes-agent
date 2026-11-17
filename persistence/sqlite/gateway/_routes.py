@@ -13,7 +13,7 @@ from persistence.gateway.routing import route_namespace
 from .._schema import _rebuild_table
 from .._schema_ddl import _RESET_CHILD_SQL, _RESET_END_REASONS_SQL, _sql_json_extract
 from ..conversation._store.sql_common import _DELEGATE_CHILD_SQL
-from ..conversation._store.retirement import RETIRED_PREFIX, _mark_retired, entry_session_id
+from ..conversation._store.retirement import RETIRED_PREFIX, _mark_retired_many, entry_session_id_sql
 
 # Accidental end reasons recovery treats as resumable: superseded_by_resume = sentinel-parked runtime replaced
 # by a fresh session.resume; startup_orphan_reap = dead-gateway sweep, same class as ws_orphan_reap but kept
@@ -59,6 +59,19 @@ _EXPIRED = "json_valid(value) AND json_extract(value, '$.retired_at') < ?"
 
 def route_fence_key(namespace, session_id):
     return f'{ROUTE_FENCE_PREFIX}{namespace}:{session_id}'
+
+
+def route_namespace_sql(key_expr):
+    """SQL twin of :func:`route_namespace` for the routing key in *key_expr*, as UTF-8 BYTES (a
+    BLOB): the second ``:``-separated segment of an ``agent:<ns>:...`` key, else ``b'main'``.
+    Byte-wise because SQLite's text functions stop at an embedded NUL where ``str.split`` does
+    not; ``:`` is one byte in UTF-8, so byte and character splitting agree. Compare the result
+    with ``CAST(<name> AS BLOB)``. Case-sensitive (no ``LIKE``); ``instr(...) > 1`` means a later
+    ``:`` exists and <ns> is non-empty."""
+    key = f"CAST({key_expr} AS BLOB)"
+    rest = f"substr({key}, 7)"
+    return (f"(CASE WHEN substr({key}, 1, 6) = CAST('agent:' AS BLOB) AND instr({rest}, x'3a') > 1 "
+            f"THEN substr({rest}, 1, instr({rest}, x'3a') - 1) ELSE CAST('main' AS BLOB) END)")
 
 
 # True when a routing save must skip an entry, checked only against the profile the route belongs
@@ -149,18 +162,23 @@ def fence_shared_routes(conn, namespace, session_ids, *, expiring=()):
     launch-keyed route to it names the retired session. The sweep fences that aged out here are
     reclaimed in the same write, so the owner's prunes bound them without the launch profile's sweep."""
     _reclaim_expired(conn, ROUTE_FENCE_PREFIX, time.time() - RETRY_HORIZON_S)
-    expiring, owned = set(expiring), {}
-    for sid in session_ids:
-        names = {namespace}
-        if not conn.execute('SELECT 1 FROM sessions WHERE id=?', (sid,)).fetchone():
-            names.add('main')
-        for name in names:
-            _mark_retired(conn, route_fence_key(name, sid), expires=sid in expiring)
-        owned[sid] = names
-    for row in conn.execute('SELECT scope,session_key,entry_json FROM gateway_routing').fetchall():
-        if route_namespace(row['session_key']) in owned.get(entry_session_id(row['entry_json']), ()):
-            conn.execute('DELETE FROM gateway_routing WHERE scope=? AND session_key=?',
-                         (row['scope'], row['session_key']))
+    expiring, ids = set(expiring), set(session_ids)
+    # One read for which ids this store holds (no per-id query), then one marker statement per
+    # expiry class (set-based, KC).
+    held = set(json.loads(conn.execute(
+        'SELECT json_group_array(id) FROM sessions WHERE id IN (SELECT value FROM json_each(?))',
+        (json.dumps(list(ids), ensure_ascii=False),)).fetchone()[0] or '[]'))
+    owned = {sid: ({namespace} if sid in held else {namespace, 'main'}) for sid in ids}
+    for expires in (True, False):
+        _mark_retired_many(conn, [route_fence_key(name, sid) for sid, names in owned.items()
+                                  if (sid in expiring) is expires for name in names], expires=expires)
+    # Set-based (KC): drop every route whose (key namespace, session id) pair is fenced, in one
+    # statement instead of a per-row Python scan under the writer mutex.
+    pairs = [[name, sid] for sid, names in owned.items() for name in names]  # order-free: no sort
+    conn.execute(
+        f'DELETE FROM gateway_routing WHERE ({route_namespace_sql("session_key")}, '
+        f'{entry_session_id_sql("entry_json")}) IN (SELECT CAST(json_extract(p.value, \'$[0]\') AS BLOB), '
+        'json_extract(p.value, \'$[1]\') FROM json_each(?) AS p)', (json.dumps(pairs),))
 
 
 def _reclaim_expired(conn, prefix, cutoff):
