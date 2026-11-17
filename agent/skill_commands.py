@@ -1117,15 +1117,13 @@ def resolve_auto_load_skills(user_config: dict | None = None) -> list[str]:
 
 
 def warm_auto_load_lookup() -> None:
-    """Gateway boot: parse the skill names an auto-load lookup compares, for the launch profile. Fills only the
-    content-digest memo (``skills_tool._memo_parse``): the lookup still reads every file, so an edit shows up on
-    the next chat. Loads no skill and records no use."""
+    """Gateway boot: build the lookup index an auto-load lookup answers from, for the launch profile (KC: lookups
+    use ``skills_tool._LookupIndex``, not the parse memo upstream fills here). A match is still checked on disk,
+    so an edit shows up on the next chat. Loads no skill and records no use."""
     if not can_read_skills() or not resolve_auto_load_skills():
         return
-    from agent.skill_utils import iter_skill_index_files
-    from tools.skills_tool import _declared_skill_name, _skills_dir
-    for skill_md in iter_skill_index_files(_skills_dir(), "SKILL.md"):
-        _declared_skill_name(skill_md)
+    from tools.skills_tool import _lookup_index, _skills_dir
+    _lookup_index(_skills_dir())
 
 
 def build_auto_load_prompt(
