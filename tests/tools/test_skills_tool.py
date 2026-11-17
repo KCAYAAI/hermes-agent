@@ -1184,6 +1184,8 @@ class TestDeclaredNameStatCache:
 
     @pytest.mark.platforms("posix")
     def test_settled_unchanged_files_are_not_reread(self, tmp_path, monkeypatch, counting_reader):
+        # KC: lookups answer from the index; the stat cache serves the walk the index falls back to.
+        monkeypatch.setattr(skills_tool_module, "_indexed_skill_matches", lambda *_a, **_k: None)
         for i in range(3):
             self._skill(tmp_path, f"other-{i}", f"other-{i}")
         self._skill(tmp_path, "alias-dir", "target")
@@ -1229,7 +1231,10 @@ class TestDeclaredNameStatCache:
         assert skills_tool_module._declared_skill_name(skill_md) == "target"
         assert counting_reader["alias-dir"] == primed + 1
 
-    def test_in_place_same_size_rename_is_seen_on_the_next_view(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("indexed", [True, False])  # KC: through the lookup index, and through the walk
+    def test_in_place_same_size_rename_is_seen_on_the_next_view(self, tmp_path, monkeypatch, indexed):
+        if not indexed:
+            monkeypatch.setattr(skills_tool_module, "_indexed_skill_matches", lambda *_a, **_k: None)
         skill_md = self._skill(tmp_path, "alias-dir", "alpha")
         self._skill(tmp_path, "unrelated", "unrelated")
         self._advance_clock(monkeypatch)
@@ -1464,16 +1469,8 @@ class TestLookupReadsTheTreeFresh:
         (root / "linked").unlink()
         self._link(root / "linked", root.parent / "ext2")
 
-    @pytest.mark.parametrize("change, expected", [
-        ("delete_flat", ["deep/a/target.md"]),
-        ("new_category", ["cat/target.md", "deep/a/target.md", "newcat/target.md"]),
-        ("rename_category", ["cat/target.md", "moved/a/target.md"]),
-        ("remove_skill_md", ["cat/target.md", "deep/a/target.md", "pkg/sub/target.md"]),
-        ("category_becomes_symlink", ["cat/target.md"]),  # rglob never descends a symlink
-        ("symlink_retargeted", ["cat/target.md", "deep/a/target.md"]),
-    ])
-    def test_change_during_name_reads_is_seen_by_the_legacy_walk(self, tmp_path, monkeypatch, change, expected):
-        from tools import skills_tool_plugin
+    def _changes(self, tmp_path, change):
+        """The tree set up for *change*, and what each change does to it."""
         root = tmp_path / "skills"
         self._tree(root)
         if change == "symlink_retargeted":
@@ -1490,6 +1487,21 @@ class TestLookupReadsTheTreeFresh:
             "category_becomes_symlink": lambda: self._category_becomes_symlink(root),
             "symlink_retargeted": lambda: self._symlink_retargeted(root),
         }
+        return root, changes
+
+    _CHANGES = [
+        ("delete_flat", ["deep/a/target.md"]),
+        ("new_category", ["cat/target.md", "deep/a/target.md", "newcat/target.md"]),
+        ("rename_category", ["cat/target.md", "moved/a/target.md"]),
+        ("remove_skill_md", ["cat/target.md", "deep/a/target.md", "pkg/sub/target.md"]),
+        ("category_becomes_symlink", ["cat/target.md"]),  # rglob never descends a symlink
+        ("symlink_retargeted", ["cat/target.md", "deep/a/target.md"]),
+    ]
+
+    @pytest.mark.parametrize("change, expected", _CHANGES)
+    def test_change_during_name_reads_is_seen_by_the_legacy_walk(self, tmp_path, monkeypatch, change, expected):
+        from tools import skills_tool_plugin
+        root, changes = self._changes(tmp_path, change)
         real = skills_tool_plugin._read_skill_text
         fired: list[bool] = []
 
@@ -1500,7 +1512,75 @@ class TestLookupReadsTheTreeFresh:
             return real(path)
 
         monkeypatch.setattr(skills_tool_plugin, "_read_skill_text", reader)
+        # KC: this is the walk the lookup index falls back to; the index has its own case below.
+        monkeypatch.setattr(skills_tool_module, "_indexed_skill_matches", lambda *_a, **_k: None)
         candidates = skills_tool_module._collect_skill_candidates("target", None, [root])
         assert fired
         legacy = sorted(Path(md).relative_to(root).as_posix() for skill_dir, md in candidates if skill_dir is None)
         assert legacy == expected
+
+    @pytest.mark.parametrize("change, expected", _CHANGES)
+    def test_indexed_lookup_answers_like_the_walk_after_a_change(self, tmp_path, change, expected):
+        """KC: with the index warm on the old tree, a lookup that waits for a walk started after the
+        change lists the same files as the walk."""
+        root, changes = self._changes(tmp_path, change)
+        skills_tool_module.clear_skills_cache()
+
+        def legacy(candidates):
+            return sorted(Path(md).relative_to(root).as_posix() for skill_dir, md in candidates if skill_dir is None)
+
+        assert skills_tool_module._indexed_skill_matches(root, "target") is not None  # the index serves this tree
+        before = legacy(skills_tool_module._collect_skill_candidates("target", None, [root]))
+        changes[change]()
+        started = skills_tool_module.time.monotonic()
+        after = legacy(skills_tool_module._collect_skill_candidates_pass("target", None, [root], since=started))
+        assert after == expected
+        assert change == "symlink_retargeted" or after != before
+        # The index gave that answer, and a walk that started after the change confirmed it.
+        assert skills_tool_module._indexed_skill_matches(root, "target", since=started) is not None
+        assert skills_tool_module._SKILL_LOOKUP_INDEX[os.path.realpath(root)].checked_from >= started
+
+    @pytest.mark.platforms("posix")
+    def test_a_link_retargeted_mid_read_and_restored_still_collides(self, tmp_path, monkeypatch):
+        """KC: the index hands a linked SKILL.md to the walk. The walk must not answer for the restored
+        link from the header it read while the link pointed elsewhere: the collision would be missed."""
+        from tools import skills_tool_plugin
+        monkeypatch.setattr(skills_tool_module, "filesystem_type", lambda _path, _dev: "ext4")
+        TestDeclaredNameStatCache._advance_clock(monkeypatch)
+        skills_tool_module.clear_skills_cache()
+        root = tmp_path / "skills"
+        targets = {}
+        for name in ("alpha", "beta"):
+            targets[name] = tmp_path / f"{name}.md"
+            targets[name].write_text(f"---\nname: {name}\ndescription: d.\n---\nbody\n", encoding="utf-8")
+        self._skill(root, "other")
+        (root / "legacy").mkdir()
+        (root / "legacy/alpha.md").write_text("flat\n", encoding="utf-8")
+        link = root / "alias/SKILL.md"
+        link.parent.mkdir()
+
+        def point(name):
+            self._link(link.with_name("new-link"), targets[name])
+            os.replace(link.with_name("new-link"), link)
+
+        point("alpha")
+        real, fired = skills_tool_plugin._read_skill_text, []
+
+        def reader(path):
+            if Path(path) == link and not fired:
+                fired.append(True)
+                point("beta")
+            return real(path)
+
+        monkeypatch.setattr(skills_tool_plugin, "_read_skill_text", reader)
+
+        def found(name):
+            return sorted(Path(md).relative_to(root).as_posix() for _dir, md
+                          in skills_tool_module._collect_skill_candidates(name, None, [root]))
+
+        found("alpha")
+        assert fired
+        found("other")
+        point("alpha")
+        skills_tool_module.clear_skill_lookup_index()
+        assert found("alpha") == ["alias/SKILL.md", "legacy/alpha.md"]
