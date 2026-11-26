@@ -21,6 +21,16 @@ from tests.waiting import async_wait_until
 from hermes_constants import get_hermes_home
 
 
+@pytest.fixture(autouse=True)
+def _kc_upstream_hot_restart(monkeypatch):
+    """KC: these tests assert upstream's hot restart (``gateway.platform_hot_restart`` true, the default
+    when the key is unset), e.g. a rescan retiring a platform disabled while it installs. Their runners
+    skip the boot read of the switch, and on KC an unread switch holds every restart and stop. KC's held
+    behavior is tested in test_kc_platform_hot_restart_off.py."""
+    from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin
+    monkeypatch.setattr(GatewayPlatformReconcileMixin, "_kc_platform_hot_restart", True, raising=False)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("install_ok", [True, False])
 async def test_install_runs_off_loop_and_is_not_retried_on_it(tmp_path, monkeypatch, install_ok):
