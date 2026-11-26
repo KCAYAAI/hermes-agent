@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from gateway.run_platform_reconcile import (
-    _VERB_WAIT_SECS, PlatformConfigUnreadable, _platform_owner, _receipt, _runner_read_env, _unreadable_receipt,
+    _VERB_WAIT_SECS, PlatformConfigUnreadable, _defer_held, _platform_owner, _receipt, _runner_read_env, _unreadable_receipt,
     declared_platform_env, foreign_env_prefixes, load_platform_config_strict, plan_platform_changes,
     publish_runner_owned_settings, requested_profile,
 )
@@ -106,6 +106,7 @@ async def _reconcile_primary(runner: Any, primary: str, plugin_key: str) -> dict
                                          **{n: why for n, why in blocked.items() if n in names}}
     plan = plan_platform_changes({p: bp for p, (_c, bp) in wanted.items() if p in owned},
                                  {p: bp for p, bp in built.items() if p in owned}, live)
+    plan = runner._kc_hold_live_adapters(plan, primary)  # KC: gateway.platform_hot_restart
     for platform in plan.forget:
         built.pop(platform, None)
     publish_runner_owned_settings({p: c for p, c in runner.config.platforms.items() if p in owned}, fresh.platforms)
@@ -113,8 +114,9 @@ async def _reconcile_primary(runner: Any, primary: str, plugin_key: str) -> dict
         await runner._execute_primary_plan(plan, fresh, wanted, built, f"plugin {plugin_key}")
     finally:
         runner._primary_platform_plan = None
-    return runner._recorded(_receipt(primary, plan.start, plan.restart, plan.stop, runner._primary_platform_states(),
-                                     dict(getattr(runner, "_primary_blocked_platforms", None) or {})))
+    return runner._recorded(_defer_held(_receipt(
+        primary, plan.start, plan.restart, plan.stop, runner._primary_platform_states(),
+        dict(getattr(runner, "_primary_blocked_platforms", None) or {})), plan))
 
 
 async def _reconcile_secondary(runner: Any, name: str, plugin_key: str) -> dict:
