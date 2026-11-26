@@ -51,6 +51,9 @@ ALLOWLIST = {
     # hermes_cli.config is importable; it reads one display key best-effort and
     # defaults to the classic REPL on any error.
     "hermes_cli/main.py",
+    # KC: read_platform_hot_restart() reads one key of the install owner's file by explicit path, once per
+    # process before any adapter exists, with no shared config cache or lock; every failed read holds.
+    "gateway/run_platform_reconcile.py",
 }
 
 # Directories that never count (tests may build fixture configs freely).
