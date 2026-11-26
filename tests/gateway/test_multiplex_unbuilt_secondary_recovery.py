@@ -21,6 +21,15 @@ from tests.gateway.test_multiplex_adapter_registry import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _kc_upstream_hot_restart(monkeypatch):
+    """KC: these tests assert upstream's hot restart (``gateway.platform_hot_restart`` true, the default
+    when the key is unset). Their runners skip the boot read of the switch, and on KC an unread switch
+    holds every restart and stop. KC's held behavior is tested in test_kc_platform_hot_restart_off.py."""
+    from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin
+    monkeypatch.setattr(GatewayPlatformReconcileMixin, "_kc_platform_hot_restart", True, raising=False)
+
+
 class _PluginPlatformRecoveryAdapter(_SecondaryRecoveryAdapter):
     """A secondary adapter on a platform that is NOT a builtin: the one shape whose creation can
     return None and still heal (a bundled plugin whose deferred load died transiently)."""
