@@ -4392,6 +4392,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata)
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
         generation = None
+        # KC: set when a queued follow-up was handed off; it starts once this turn's stops are done.
+        handoff_gate: Optional[asyncio.Event] = None
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
@@ -4478,7 +4480,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
                 await self._fire_post_delivery_callback_with_outcome(  # done before the follow-up starts
                     session_key, generation, reply_complete)
-                self._spawn_drain_task(pending_event, session_key, delay=delay)
+                # KC: the follow-up's task exists from here (a cancel of this turn cannot drop it), but
+                # it starts only after this turn's remaining typing stops below: on Slack one status
+                # is shared per bot per thread, and a late stop from here cleared the follow-up's line.
+                handoff_gate = asyncio.Event()
+                self._spawn_drain_task(pending_event, session_key, delay=delay, after=handoff_gate)
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
             expected = asyncio.current_task() in self._expected_cancelled_tasks
@@ -4496,13 +4502,17 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         finally:
             await self._release_turn_marker(event)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
-            # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it alive.
-            await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
-            await self._fire_post_delivery_callback_with_outcome(
-                session_key, getattr(interrupt_event, "_hermes_run_generation", None) if generation is None else generation,
-                reply_complete)
-            # Callback work or a late refresh may have recreated typing — one final bounded stop.
-            await self._stop_typing_refresh(event.source.chat_id, None, metadata=_typing_metadata, stop_attempts=1, event=event)
+            try:
+                # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it alive.
+                await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
+                await self._fire_post_delivery_callback_with_outcome(
+                    session_key, getattr(interrupt_event, "_hermes_run_generation", None) if generation is None else generation,
+                    reply_complete)
+                # Callback work or a late refresh may have recreated typing — one final bounded stop.
+                await self._stop_typing_refresh(event.source.chat_id, None, metadata=_typing_metadata, stop_attempts=1, event=event)
+            finally:
+                if handoff_gate is not None:
+                    handoff_gate.set()  # KC: the handed-off follow-up may start now (also on a cancel)
             # Flush any timer that missed the in-band drain, then reconcile ownership.
             await self._flush_text_debounce_now(session_key)
             self._finish_session_task(session_key, interrupt_event)
@@ -4543,7 +4553,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         return delay
 
     def _spawn_drain_task(self, pending_event: MessageEvent, session_key: str,
-                          delay: float = 0.0) -> None:
+                          delay: float = 0.0, after: Optional[asyncio.Event] = None) -> None:
         """Hand the session to a fresh task for a queued follow-up — never recurse (chained
         follow-ups grew the C stack to SIGSEGV). Clearing (not deleting) the Event keeps the guard
         live for concurrent inbound; ownership moves so stale-lock detection works. With ``delay``
@@ -4556,10 +4566,17 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         guard = self._active_sessions.get(session_key)
         self._track_session_task(
             session_key,
-            asyncio.create_task(self._drain_after(pending_event, session_key, delay, guard)))
+            asyncio.create_task(self._drain_after(pending_event, session_key, delay, guard, after)))
+
+    # KC: longest a handed-off follow-up waits for its predecessor's typing stops (each stop is one
+    # platform call; a stuck one must not hold the follow-up).
+    _HANDOFF_GATE_TIMEOUT_S = 10.0
 
     async def _drain_after(self, pending_event: MessageEvent, session_key: str, delay: float,
-                           guard: Optional[asyncio.Event]) -> None:
+                           guard: Optional[asyncio.Event], after: Optional[asyncio.Event] = None) -> None:
+        if after is not None and not after.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(after.wait(), self._HANDOFF_GATE_TIMEOUT_S)
         if delay > 0:
             await asyncio.sleep(delay)
             await self._flush_text_debounce_now(session_key)  # as every other task exit does
