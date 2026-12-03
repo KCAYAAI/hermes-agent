@@ -6264,6 +6264,7 @@ class TestAgentSessionsIndependentValidation:
             return future
 
         monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", capture)
+        a._STATUS_CALLER_WAIT_S = 0.05  # KC: the clear waits behind the pause; the caller stops waiting
         a.pause_typing_for_chat("C123")
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
@@ -6274,8 +6275,13 @@ class TestAgentSessionsIndependentValidation:
             release.set()
             for future in futures:
                 await asyncio.wrap_future(future)
+            # KC: the clear was queued behind the pause (the pause may already be at Slack, so it
+            # is no longer cancelled); it goes out once Slack answered the pause.
+            queued = [w.task for q in list(a._status_writes.values()) for w in q]
+            if queued:
+                await asyncio.wait(queued, timeout=5)
         assert not a._active_status_threads
-        assert completed[-1] == "active"
+        assert completed[-2:] == ["suspended", "active"]
 
 
 class TestNativeTaskCardAmbiguousStart:
