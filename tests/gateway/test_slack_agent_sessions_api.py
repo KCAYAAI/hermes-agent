@@ -96,6 +96,124 @@ class TestAgentSessionsApiRouting:
         assert [c.kwargs["status"] for c in a._app.client.assistant_threads_setStatus.call_args_list] == [
             "is thinking..."]
 
+    # KC: the working line must always clear. Slack moves a session to processing on its own
+    # (chat.startStream, a refresh that landed after we gave up on it), so the adapter's
+    # memory of "last sent active" is not proof the thread shows active. Only a repeated
+    # processing refresh is skipped; there is no delayed re-clear (r40 pass 2: a timer cannot
+    # tell the next turn's card-only or other-workspace-keyed activity from an idle thread).
+
+    @pytest.mark.asyncio
+    async def test_second_clear_is_sent_even_right_after_the_first(self):
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._app.client.agents_sessions_setStatus = AsyncMock()
+        meta = {"thread_id": "parent_ts"}
+        await a.send_typing("C123", metadata=meta)
+        await a.stop_typing("C123", metadata=meta)
+        # Slack flips the session back to processing here (late refresh / stream start);
+        # the turn's final bounded stop must still reach Slack.
+        await a.stop_typing("C123", metadata=meta)
+        statuses = [c.kwargs["status"] for c in a._app.client.agents_sessions_setStatus.call_args_list]
+        assert statuses == ["processing", "active", "active"]
+
+    @pytest.mark.asyncio
+    async def test_suspended_is_sent_even_when_last_sent_was_suspended(self):
+        import asyncio
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._app.client.agents_sessions_setStatus = AsyncMock()
+        meta = {"thread_id": "parent_ts"}
+        await a.send_typing("C123", metadata=meta)
+        for _ in range(2):
+            await asyncio.to_thread(a.pause_typing_for_chat, "C123")
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+        statuses = [c.kwargs["status"] for c in a._app.client.agents_sessions_setStatus.call_args_list]
+        assert statuses == ["processing", "suspended", "suspended"]
+
+    @pytest.mark.asyncio
+    async def test_abandoned_refresh_does_not_suppress_the_next_clear(self):
+        import asyncio
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        gate = asyncio.Event()
+        calls = []
+
+        async def _set_status(**kw):
+            calls.append(kw["status"])
+            if len(calls) == 3:
+                await gate.wait()  # the next turn's first refresh hangs; the caller gives up on it
+
+        a._app.client.agents_sessions_setStatus = _set_status
+        meta = {"thread_id": "parent_ts"}
+        await a.send_typing("C123", metadata=meta)
+        await a.stop_typing("C123", metadata=meta)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await a.send_typing("C123", metadata=meta)
+        # That processing write may still land at Slack: the clear that follows must go out.
+        await a.stop_typing("C123", metadata=meta)
+        assert calls == ["processing", "active", "processing", "active"]
+
+    # r40 pass 1 review findings (Fable 5.2, Astra 6.2): the candidate's delayed re-clear wrote
+    # active over a running turn. These pin that a finished turn's clear never fires later.
+
+    @pytest.mark.asyncio
+    async def test_no_later_clear_over_a_turn_keyed_with_its_workspace(self):
+        import asyncio
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._STATUS_SETTLE_DELAYS_S = (0.05,)  # pass 1's knob; inert once the settle is gone
+        a._app.client.agents_sessions_setStatus = AsyncMock()
+        # A background-process receipt clears the thread with no workspace in its metadata...
+        await a.stop_typing("C123", metadata={"thread_id": "parent_ts"})
+        # ...then the person's next turn in that thread tracks it under its workspace.
+        await a.send_typing("C123", metadata={"thread_id": "parent_ts", "slack_team_id": "T1"})
+        await asyncio.sleep(0.2)
+        statuses = [c.kwargs["status"] for c in a._app.client.agents_sessions_setStatus.call_args_list]
+        assert statuses == ["active", "processing"]
+
+    @pytest.mark.asyncio
+    async def test_no_later_clear_over_a_card_only_turn(self):
+        import asyncio
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._STATUS_SETTLE_DELAYS_S = (0.05,)
+        a._app.client.agents_sessions_setStatus = AsyncMock()
+        meta = {"thread_id": "parent_ts"}
+        await a.send_typing("C123", metadata=meta)
+        await a.stop_typing("C123", metadata=meta)
+        # The next turn opens only a native card (chat.startStream sets processing at Slack) and
+        # never calls send_typing: nothing in the adapter may write active over it later.
+        await asyncio.sleep(0.2)
+        statuses = [c.kwargs["status"] for c in a._app.client.agents_sessions_setStatus.call_args_list]
+        assert statuses == ["processing", "active"]
+
+    @pytest.mark.asyncio
+    async def test_failed_pause_keeps_the_last_sent_processing(self):
+        import asyncio
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        calls = []
+
+        async def _set_status(**kw):
+            calls.append(kw["status"])
+            if kw["status"] == "suspended":
+                raise RuntimeError("rejected")
+
+        a._app.client.agents_sessions_setStatus = _set_status
+        meta = {"thread_id": "parent_ts"}
+        await a.send_typing("C123", metadata=meta)
+        await asyncio.to_thread(a.pause_typing_for_chat, "C123")
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        await asyncio.to_thread(a.resume_typing_for_chat, "C123")
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        # As on live: a rejected pause does not make the resume send a second processing, which
+        # a turn-end cancel could otherwise leave landing after the final clear.
+        assert calls == ["processing", "suspended"]
+
     @pytest.mark.asyncio
     async def test_thread_title_uses_agents_sessions_rename(self):
         _slack_mod._AGENT_SESSIONS_SUPPORTED = True
