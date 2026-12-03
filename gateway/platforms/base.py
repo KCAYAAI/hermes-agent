@@ -4392,6 +4392,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata)
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
         generation = None
+        handed_off = False  # KC: set once the queued follow-up owns the session
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
@@ -4478,6 +4479,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
                 await self._fire_post_delivery_callback_with_outcome(  # done before the follow-up starts
                     session_key, generation, reply_complete)
+                # KC: the final bounded stop also runs before the follow-up starts. After the handoff
+                # this turn writes no typing status: on Slack one status is shared per bot per thread,
+                # so a late stop from here would clear the follow-up's working line.
+                await self._stop_typing_refresh(
+                    event.source.chat_id, None, metadata=_typing_metadata, stop_attempts=1, event=event)
+                handed_off = True
                 self._spawn_drain_task(pending_event, session_key, delay=delay)
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
@@ -4497,12 +4504,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             await self._release_turn_marker(event)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it alive.
-            await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
+            if not handed_off:  # KC: a handed-off turn already stopped typing (see above)
+                await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
             await self._fire_post_delivery_callback_with_outcome(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None) if generation is None else generation,
                 reply_complete)
             # Callback work or a late refresh may have recreated typing — one final bounded stop.
-            await self._stop_typing_refresh(event.source.chat_id, None, metadata=_typing_metadata, stop_attempts=1, event=event)
+            if not handed_off:
+                await self._stop_typing_refresh(event.source.chat_id, None, metadata=_typing_metadata, stop_attempts=1, event=event)
             # Flush any timer that missed the in-band drain, then reconcile ownership.
             await self._flush_text_debounce_now(session_key)
             self._finish_session_task(session_key, interrupt_event)

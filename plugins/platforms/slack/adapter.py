@@ -324,6 +324,9 @@ def _agent_session_status(status: str) -> str:
 _AGENT_SESSION_STATES = frozenset({"active", "processing", "suspended", "closed"})
 # Re-send an unchanged lifecycle value at most this often (Slack may reset it on posts).
 _AGENT_STATUS_REFRESH_S = 60.0
+# KC: after a ``processing`` write that got no answer, clears are never skipped as repeats for
+# this long: the request may still reach Slack (the SDK's HTTP timeout is 30 s) after a clear.
+_STATUS_UNCONFIRMED_S = 35.0
 
 
 def _session_title_method(client: Any):
@@ -1122,6 +1125,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self._thread_context_cache: dict[str, _ThreadContextCache] = {}
         # Last Agent Sessions lifecycle value written per (team, channel, thread).
         self._agent_session_states: dict[tuple[str, str, str], tuple[str, float]] = {}
+        # KC: thread -> monotonic deadline while an unanswered ``processing`` write may still land.
+        self._status_unconfirmed: dict[tuple[str, str, str], float] = {}
         # Per-thread lifecycle write ordering (lock) and invalidation (generation bumped by clears).
         self._status_write_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._status_generations: dict[tuple[str, str, str], int] = {}
@@ -3020,21 +3025,43 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     async def _set_thread_status_unlocked(
         self, chat_id: str, team_id: str, thread_ts: str, status: str, fail_label: str) -> None:
         """Agent Sessions receives lifecycle values only and repeats of the same value are
-        skipped; the legacy Assistant API receives the text line. Failures are debug-logged."""
+        skipped; the legacy Assistant API receives the text line. Failures are debug-logged.
+
+        KC: a ``processing`` write that got no answer (cancelled when the typing loop gave up on
+        it, or failed) may still reach Slack later, so the adapter no longer knows what Slack
+        shows: for ``_STATUS_UNCONFIRMED_S`` after it, a repeated clear is sent instead of
+        skipped. Otherwise repeats stay skipped, because a finished turn's extra clear can land
+        on the next turn's working line."""
         try:
             client = self._get_client(chat_id, team_id=team_id)
             if _uses_agent_sessions(client):
                 status = _agent_session_status(status)
                 key = self._workspace_thread_key(team_id, chat_id, str(thread_ts))
                 last = self._agent_session_states.get(key) if key else None
-                if last and last[0] == status and time.monotonic() - last[1] < _AGENT_STATUS_REFRESH_S:
+                now = time.monotonic()
+                unconfirmed = bool(key) and self._status_unconfirmed.get(key, 0.0) > now
+                if (last and last[0] == status and now - last[1] < _AGENT_STATUS_REFRESH_S
+                        and not (status == "active" and unconfirmed)):
                     return
-                await client.agents_sessions_setStatus(
-                    channel_id=chat_id, thread_ts=thread_ts, status=status)
+                answered = False
+                try:
+                    response = await client.agents_sessions_setStatus(
+                        channel_id=chat_id, thread_ts=thread_ts, status=status)
+                    answered = True
+                finally:
+                    if not answered and status == "processing" and key:
+                        self._status_unconfirmed[key] = time.monotonic() + _STATUS_UNCONFIRMED_S
+                        self._evict_oldest_by_ts(
+                            self._status_unconfirmed, self._ACTIVE_STATUS_THREADS_MAX, lambda k: k[2])
                 if key:
                     self._agent_session_states[key] = (status, time.monotonic())
                     self._evict_oldest_by_ts(
                         self._agent_session_states, self._ACTIVE_STATUS_THREADS_MAX, lambda k: k[2])
+                session = response.get("status") if hasattr(response, "get") else None
+                if status == "active" and isinstance(session, str) and session in ("processing", "suspended"):
+                    # The session shows the busiest agent in it; another app still marks it busy.
+                    logger.info("[Slack] thread %s/%s still shows %s after this bot went idle "
+                                "(another agent in the session)", chat_id, thread_ts, session)
                 return
             await client.assistant_threads_setStatus(
                 channel_id=chat_id, thread_ts=thread_ts, status=status)
