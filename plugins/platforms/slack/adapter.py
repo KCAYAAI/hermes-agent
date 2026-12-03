@@ -324,6 +324,22 @@ def _agent_session_status(status: str) -> str:
 _AGENT_SESSION_STATES = frozenset({"active", "processing", "suspended", "closed"})
 # Re-send an unchanged lifecycle value at most this often (Slack may reset it on posts).
 _AGENT_STATUS_REFRESH_S = 60.0
+# KC: typing-metadata key naming the turn a status write belongs to (status_metadata_for_turn).
+_STATUS_TURN_KEY = "_kc_status_turn"
+
+
+def _status_turn(metadata: Any) -> str:
+    return str(metadata.get(_STATUS_TURN_KEY) or "") if isinstance(metadata, dict) else ""
+
+
+class _StatusWrite:
+    """KC: one queued thread-status write (see SlackAdapter._set_thread_status)."""
+    __slots__ = ("generation", "started", "status", "takeover", "task", "turn")
+
+    def __init__(self, status: str, generation: Optional[int], turn: str, takeover: int) -> None:
+        self.status, self.generation, self.turn, self.takeover = status, generation, turn, takeover
+        self.started = False
+        self.task: asyncio.Future = None  # type: ignore[assignment]  # set right after creation
 
 
 def _session_title_method(client: Any):
@@ -1125,7 +1141,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Per-thread lifecycle write ordering (lock) and invalidation (generation bumped by clears).
         self._status_write_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._status_generations: dict[tuple[str, str, str], int] = {}
-        self._status_inflight: dict[tuple[str, str, str], tuple[asyncio.Future, int]] = {}
+        # KC: status writes per thread in issue order (see _set_thread_status); stream starts per
+        # thread (see _take_over_status); clears a stream start dropped, per thread.
+        self._status_writes: dict[tuple[str, str, str], list[_StatusWrite]] = {}
+        self._status_takeovers: dict[tuple[str, str, str], int] = {}
+        self._status_dropped_clears: dict[tuple[str, str, str], int] = {}
         self._status_loop: Optional[asyncio.AbstractEventLoop] = None
         # Threads already rehydration-checked this process (first reply after a restart injects
         # missed messages exactly once); message IDs with reaction lifecycle (bounded: an exception
@@ -1942,6 +1962,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if _disposals:
             await asyncio.wait(_disposals, timeout=self._TASK_CARD_DISPOSAL_DRAIN_S)
         await self._stop_socket_mode_handler()
+        await self._drain_status_writes()  # KC: before the clients close
         await self._close_workspace_clients()
         self._app = self._app_token = self._proxy_url = self._bot_user_id = None
         self._team_clients, self._team_bot_user_ids = {}, {}
@@ -2187,7 +2208,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         the stream was retired (abandoned) while the start was in flight: its turn has already read
         its cleanup list, so the adapter takes the new card down itself and the caller sends
         nothing to it."""
-        await self._start_native_task_card_stream(client, stream, metadata)
+        takeover = self._take_over_status(stream.channel, stream.thread_ts)  # KC: see _take_over_status
+        try:
+            await self._start_native_task_card_stream(client, stream, metadata)
+        except Exception:
+            await self._restore_status_takeover(stream.channel, takeover)
+            raise
         if not stream.retired:
             return True
         self._dispose_retired_task_card(client, stream.channel, stream.stream_ts)
@@ -2748,16 +2774,21 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             start_kwargs["recipient_team_id"] = str(team_id)
         if text[base:].strip():
             start_kwargs["markdown_text"] = text[base:]
+        takeover = self._take_over_status(chat_id, thread_ts)  # KC: see _take_over_status
         try:
-            response = await client.chat_startStream(**start_kwargs)
-        except Exception as exc:
-            if not (_slack_error_is(exc, "user_not_found") and start_kwargs.get("recipient_user_id")):
-                raise
-            # External (Slack Connect) sender: retry once without the foreign recipient user.
-            logger.info("[Slack] startStream rejected recipient_user_id (external user); "
-                        "retrying stream without it: channel=%s", chat_id)
-            start_kwargs.pop("recipient_user_id", None)
-            response = await client.chat_startStream(**start_kwargs)
+            try:
+                response = await client.chat_startStream(**start_kwargs)
+            except Exception as exc:
+                if not (_slack_error_is(exc, "user_not_found") and start_kwargs.get("recipient_user_id")):
+                    raise
+                # External (Slack Connect) sender: retry once without the foreign recipient user.
+                logger.info("[Slack] startStream rejected recipient_user_id (external user); "
+                            "retrying stream without it: channel=%s", chat_id)
+                start_kwargs.pop("recipient_user_id", None)
+                response = await client.chat_startStream(**start_kwargs)
+        except Exception:
+            await self._restore_status_takeover(chat_id, takeover)
+            raise
         ts = response.get("ts") if response else None
         if not ts:
             raise RuntimeError("chat.startStream returned no ts")
@@ -2946,7 +2977,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 _status_started = time.monotonic()
             self._active_status_threads[status_key] = {
                 "thread_ts": str(thread_ts), "team_id": str(team_id) if team_id else "",
-                "started": _status_started}
+                "started": _status_started, "turn": _status_turn(metadata)}
             # Evict oldest-thread-first (key[2] is the thread ts) so the newest survives.
             self._evict_oldest_by_ts(
                 self._active_status_threads, self._ACTIVE_STATUS_THREADS_MAX, lambda k: k[2])
@@ -2954,7 +2985,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         _status = getattr(self, "_status_text", {}).get(str(chat_id)) or getattr(
             self.config, "typing_status_text", None)
         _status = _status or self._default_status_text(_status_started)
-        await self._set_thread_status(chat_id, team_id, thread_ts, _status, "failed")
+        await self._set_thread_status(
+            chat_id, team_id, thread_ts, _status, "failed", turn=_status_turn(metadata))
 
     def _status_write_lock(self, key: tuple[str, str, str]) -> asyncio.Lock:
         """Per-thread lock so lifecycle writes reach Slack in the order they were issued."""
@@ -2962,8 +2994,18 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         lock = locks.get(key)
         if lock is None:
             lock = locks[key] = asyncio.Lock()
-            self._evict_oldest_by_ts(locks, self._ACTIVE_STATUS_THREADS_MAX, lambda k: k[2])
+            self._evict_idle_status_keys(locks)
         return lock
+
+    def _evict_idle_status_keys(self, table: dict) -> None:
+        """KC: oldest-thread-first eviction that skips threads with status writes still queued: a
+        new lock or takeover count for a busy thread would let a write pass the one in flight."""
+        excess = len(table) - self._ACTIVE_STATUS_THREADS_MAX
+        if excess <= 0:
+            return
+        busy = self._status_writes
+        for key in sorted((k for k in table if k not in busy), key=lambda k: k[2])[:excess]:
+            table.pop(key, None)
 
     def _status_generation(self, key: Optional[tuple[str, str, str]]) -> int:
         return self._status_generations.get(key, 0) if key else 0
@@ -2976,46 +3018,142 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         gens[key] = gens.get(key, 0) + 1
         self._evict_oldest_by_ts(gens, self._ACTIVE_STATUS_THREADS_MAX, lambda k: k[2])
 
+    # KC: a status write slower than this is logged at INFO (ids only), so a stuck line can be traced.
+    _STATUS_SLOW_WRITE_S = 1.5
+    # KC: how long disconnect waits for queued status writes before the clients close.
+    _STATUS_DISCONNECT_DRAIN_S = 1.0
+
     async def _set_thread_status(
         self, chat_id: str, team_id: str, thread_ts: str, status: str, fail_label: str,
-        *, generation: Optional[int] = None) -> None:
+        *, generation: Optional[int] = None, turn: str = "") -> None:
         """Thread status write (empty ``status`` clears). Writes for one thread are serialized,
         and a write scheduled under an older ``generation`` is dropped, so a queued or in-flight
-        pause can never land after the turn's final clear."""
+        pause can never land after the turn's final clear.
+
+        KC: each write runs as its own task, in issue order under the thread's lock. Once its request
+        may have been sent, only a clear from ANOTHER turn (or none) cancels it, as live does
+        (see _cancel_stale_status_write); its own caller giving up or being cancelled does not. Live
+        also let the turn's own typing timeout and own clear cancel it: the request could still reach
+        Slack after the clear, the repeat cache never recorded it, and the turn's later clears were
+        skipped as repeats, leaving the thread "working" until Slack's one-hour timeout. A caller
+        waits for its own write only when nothing is queued ahead of it."""
         key = self._workspace_thread_key(team_id, chat_id, str(thread_ts))
         if key is None:
             await self._set_thread_status_unlocked(chat_id, team_id, thread_ts, status, fail_label)
             return
-        async with self._status_write_lock(key):
-            started_gen = self._status_generation(key)
-            if generation is not None and generation != started_gen:
-                logger.debug("[Slack] dropped stale thread status %s for %s", status, key)
-                return
-            # Run the API call as its own task so a later clear can cancel it while it is still
-            # in flight (see _cancel_stale_status_write) without cancelling this caller.
-            inner = asyncio.ensure_future(
-                self._set_thread_status_unlocked(chat_id, team_id, thread_ts, status, fail_label))
-            self._status_inflight[key] = (inner, started_gen)
-            try:
-                await inner
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if inner.cancelled() and not (current and current.cancelling()):
-                    logger.debug("[Slack] cancelled stale in-flight thread status %s for %s", status, key)
-                    return
-                raise
-            finally:
-                if self._status_inflight.get(key, (None, 0))[0] is inner:
-                    self._status_inflight.pop(key, None)
+        queue = self._status_writes.setdefault(key, [])
+        tail = queue[-1] if len(queue) > 1 else None  # never join the head: its caller may cancel it
+        if (tail is not None and status and not tail.started and not tail.task.done()
+                and (tail.status, tail.generation, tail.turn) == (status, generation, turn)):
+            return  # an identical refresh is already queued; clears never join (each is a retry)
+        write = _StatusWrite(status, generation, turn, self._status_takeovers.get(key, 0))
+        write.task = asyncio.ensure_future(
+            self._ordered_status_write(key, write, chat_id, team_id, thread_ts, fail_label))
+        queue.append(write)
+        write.task.add_done_callback(lambda _t, k=key, w=write: self._forget_status_write(k, w))
+        if queue[0] is not write:
+            return  # queued behind another write: the caller does not wait for it
+        try:
+            await asyncio.shield(write.task)
+        except asyncio.CancelledError:
+            if not write.started:
+                write.task.cancel()  # not sent yet: nothing can land later
+            if write.task.done() and not (asyncio.current_task() and asyncio.current_task().cancelling()):
+                return  # the write itself was cancelled (a clear from another turn), not this caller
+            raise
 
-    def _cancel_stale_status_write(self, key: Optional[tuple[str, str, str]]) -> None:
-        """Cancel an in-flight lifecycle write that started before the current generation, so
-        the turn's final clear does not wait behind (or get overwritten by) an older pause."""
+    async def _ordered_status_write(
+        self, key: tuple[str, str, str], write: _StatusWrite, chat_id: str, team_id: str,
+        thread_ts: str, fail_label: str) -> None:
+        async with self._status_write_lock(key):
+            write.started = True
+            if write.generation is not None and write.generation != self._status_generation(key):
+                logger.debug("[Slack] dropped stale thread status %s for %s", write.status, key)
+                return
+            if not write.status and write.takeover != self._status_takeovers.get(key, 0):
+                # A stream started in the thread after this clear was issued: Slack shows that
+                # stream's turn working now, and this older clear must not end it.
+                self._status_dropped_clears[key] = self._status_dropped_clears.get(key, 0) + 1
+                logger.debug("[Slack] dropped a clear issued before a stream start for %s", key)
+                return
+            began = time.monotonic()
+            try:
+                await self._set_thread_status_unlocked(
+                    chat_id, team_id, thread_ts, write.status, fail_label)
+            except asyncio.CancelledError:
+                logger.debug("[Slack] cancelled in-flight thread status %s for %s", write.status, key)
+                raise
+            took = time.monotonic() - began
+            if took >= self._STATUS_SLOW_WRITE_S:
+                logger.info("[Slack] thread status %s took %.1fs: channel=%s thread=%s",
+                            "clear" if not write.status else "set", took, chat_id, thread_ts)
+
+    def _forget_status_write(self, key: tuple[str, str, str], write: _StatusWrite) -> None:
+        queue = self._status_writes.get(key)
+        if queue is None:
+            return
+        with contextlib.suppress(ValueError):
+            queue.remove(write)
+        if not queue:
+            self._status_writes.pop(key, None)
+        task = write.task
+        if task.done() and not task.cancelled() and task.exception() is not None:
+            logger.debug("[Slack] thread status write failed for %s: %s", key, task.exception())
+
+    def _cancel_stale_status_write(self, key: Optional[tuple[str, str, str]], turn: str = "") -> None:
+        """Cancel the in-flight lifecycle write so a clear does not wait behind (or get overwritten
+        by) an older write, as live does. KC: except when the write belongs to the clearing turn
+        itself: then the clear goes out after Slack answered it (see _set_thread_status)."""
         if not key:
             return
-        inflight = self._status_inflight.get(key)
-        if inflight and inflight[1] < self._status_generation(key) and not inflight[0].done():
-            inflight[0].cancel()
+        queue = self._status_writes.get(key) or []
+        head = queue[0] if queue else None
+        if head is None or not head.started or head.task.done():
+            return
+        if turn and head.turn == turn:
+            return
+        head.task.cancel()
+
+    def _take_over_status(self, chat_id: str, thread_ts: str) -> list[tuple[tuple[str, str, str], int]]:
+        """KC: a stream start (chat.startStream) sets the thread's session to processing for its
+        turn, outside the status queue. Clears issued before it and still queued are dropped (see
+        _ordered_status_write). Returns what _restore_status_takeover needs if the start fails."""
+        keys = {k for k in (*self._status_writes, *self._status_takeovers)
+                if k[1] == str(chat_id) and k[2] == str(thread_ts)}
+        marks = [(key, self._status_dropped_clears.get(key, 0)) for key in sorted(keys)]
+        for key, _ in marks:
+            self._status_takeovers[key] = self._status_takeovers.get(key, 0) + 1
+        self._evict_idle_status_keys(self._status_takeovers)
+        self._evict_idle_status_keys(self._status_dropped_clears)
+        return marks
+
+    async def _restore_status_takeover(
+            self, chat_id: str, marks: list[tuple[tuple[str, str, str], int]]) -> None:
+        """KC: the stream start failed: a clear it dropped is sent after all (judged by the cache)."""
+        for key, dropped in marks:
+            if self._status_dropped_clears.get(key, 0) > dropped:
+                await self._set_thread_status(chat_id, key[0], key[2], "", "clear after a failed start")
+
+    async def _drain_status_writes(self) -> None:
+        """KC: on disconnect, a clear queued behind its own turn's unanswered write goes out now, as
+        live sends it (the write ahead of it is cancelled); then queued writes get a moment before
+        the clients close. Nothing is cancelled beyond what live cancels."""
+        for key, queue in list(self._status_writes.items()):
+            head = queue[0] if queue else None
+            if head is not None and head.started and any(not w.status for w in queue[1:]):
+                head.task.cancel()
+        pending = [w.task for queue in list(self._status_writes.values()) for w in queue
+                   if not w.task.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=self._STATUS_DISCONNECT_DRAIN_S)
+
+    def status_metadata_for_turn(
+            self, chat_id: str, anchor: str, metadata: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """``helpers.typing_metadata_for_turn`` hook: the turn's typing metadata, tagged with the turn
+        (its own message id), so a clear can tell its own turn's status write from another's."""
+        if not isinstance(metadata, dict) or not anchor:
+            return metadata
+        return {**metadata, _STATUS_TURN_KEY: str(anchor)}
 
     async def _set_thread_status_unlocked(
         self, chat_id: str, team_id: str, thread_ts: str, status: str, fail_label: str) -> None:
@@ -3072,7 +3210,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             with contextlib.suppress(RuntimeError):
                 asyncio.run_coroutine_threadsafe(
                     self._set_thread_status(
-                        chat_id, team_id, thread_ts, status, status, generation=generation), loop)
+                        chat_id, team_id, thread_ts, status, status, generation=generation,
+                        turn=str(entry.get("turn") or "")), loop)
 
     @staticmethod
     def _default_status_text(started: Optional[float]) -> str:
@@ -3123,9 +3262,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if not thread_ts:
             return
         clear_key = self._workspace_thread_key(team_id, chat_id, str(thread_ts))
+        turn = _status_turn(metadata)
         self._bump_status_generation(clear_key)
-        self._cancel_stale_status_write(clear_key)
-        await self._set_thread_status(chat_id, team_id, thread_ts, "", "clear failed")
+        self._cancel_stale_status_write(clear_key, turn)
+        await self._set_thread_status(chat_id, team_id, thread_ts, "", "clear failed", turn=turn)
 
     def _dm_top_level_threads_as_sessions(self) -> bool:
         """Each top-level DM reply thread is its own session (default True; set
