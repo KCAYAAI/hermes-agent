@@ -849,14 +849,34 @@ def _apply_slack_proxy(client: Any, proxy_url: Optional[str]) -> None:
         client.proxy = proxy_url
 
 
-def _slack_per_request_proxy_middleware(proxy_url: Optional[str]) -> Callable[..., Awaitable[Any]]:
+def _slack_ts_float(ts: Any) -> float:
+    """A Slack ts (``"1700000000.000100"``) as epoch seconds; 0.0 when it is not one."""
+    try:
+        return float(ts)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _slack_per_request_proxy_middleware(
+    proxy_url: Optional[str], observe: Optional[Callable[[Any], None]] = None,
+) -> Callable[..., Awaitable[Any]]:
     """Bolt ``before_authorize`` middleware re-applying *proxy_url* per request: Bolt builds a fresh
     ``AsyncWebClient`` per request and ``slack_sdk`` treats ``proxy=None`` as "unspecified" (reloads
     ``HTTP(S)_PROXY``, bypassing NO_PROXY), so "go direct" only survives if re-set
-    post-construction. Symptom otherwise: sends work but every inbound ``auth.test`` fails."""
+    post-construction. Symptom otherwise: sends work but every inbound ``auth.test`` fails.
 
-    async def pin_per_request_proxy(client: Any, next_: Callable[[], Awaitable[Any]]) -> Any:
+    *observe* gets every request body first: Bolt's IgnoringSelfEvents acks this bot's own message
+    events before any listener runs, so this is the one place they can be seen."""
+
+    async def pin_per_request_proxy(
+        client: Any, next_: Callable[[], Awaitable[Any]], body: Optional[dict] = None,
+    ) -> Any:
         _apply_slack_proxy(client, proxy_url)
+        if observe is not None:
+            try:
+                observe(body)
+            except Exception:  # bookkeeping only: never block an inbound event
+                logger.debug("[Slack] before_authorize observer failed", exc_info=True)
         return await next_()
 
     return pin_per_request_proxy
@@ -1051,6 +1071,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     _STATUS_MESSAGE_IDS_MAX = 2000
     _THREAD_CACHE_MAX = 2500
     _THREAD_CACHE_TTL = 60.0
+    # Own-bot thread posts (``own_post_in_thread_since``): threads kept, ts kept per thread, and
+    # how long a post can still answer a turn (longer than any gateway agent timeout).
+    _OWN_THREAD_POSTS_MAX = 1000
+    _OWN_THREAD_POSTS_PER_THREAD = 8
+    _OWN_THREAD_POST_TTL_S = 4 * 3600.0
     # Watchdog: poll interval; reconnect after N ping_intervals of silence (Slack pings idle
     # sockets, so silence = wedged transport); grace after (re)connect for the first ping/pong.
     _socket_watchdog_interval_s = 15.0
@@ -1106,6 +1131,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Bot-sent message ts / @mentioned threads: replies there get answered without a mention.
         self._bot_message_ts: set[str] = set()
         self._mentioned_threads: set[str] = set()
+        # (channel, thread_ts) → recent (team_id, ts) this bot posted there, as Slack reported them;
+        # insertion-ordered so the least recently posted thread is evicted first.
+        self._own_thread_posts: dict[tuple[str, str], list[tuple[str, str]]] = {}
         # (team_id, channel_id, thread_ts) → Assistant thread metadata; lifecycle
         # events may precede message events and carry session-scoping identity.
         self._assistant_threads: dict[tuple[str, str, str], dict[str, str]] = {}
@@ -1833,7 +1861,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._team_clients, self._team_bot_user_ids, self._team_bot_names = {}, {}, {}
             self._app = AsyncApp(
                 token=bot_tokens[0], client=self._new_web_client(bot_tokens[0], proxy_url),
-                before_authorize=_slack_per_request_proxy_middleware(proxy_url))
+                before_authorize=_slack_per_request_proxy_middleware(proxy_url, self._note_own_bot_post))
             _apply_slack_proxy(self._app.client, proxy_url)
             for token in bot_tokens:
                 await self._authenticate_workspace(token, proxy_url)
@@ -4992,6 +5020,39 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     "[%s] handler failed after claiming ts=%s; claim released "
                     "so a retry or edit can re-drive the turn", self.name, _ts)
             raise
+
+    def _note_own_bot_post(self, body: Any) -> None:
+        """Record a message this bot posted (a script, ``hermes send``, a tool) as Slack reports it.
+
+        Only this adapter's own bot user ids count, so another profile's bot in the same thread does
+        not. Edits, deletions and every non-message event are ignored. Bounded and expiring."""
+        event = body.get("event") if isinstance(body, dict) else None
+        if not isinstance(event, dict) or event.get("type") != "message" or event.get("subtype") not in (
+                None, "", "file_share", "thread_broadcast", "bot_message"):
+            return
+        user, channel, ts = (str(event.get(k) or "") for k in ("user", "channel", "ts"))
+        if not (user and channel and ts) or user not in own_bot_ids(self._bot_user_id, self._team_bot_user_ids):
+            return
+        team = str(body.get("team_id") or event.get("team") or "")
+        key = (channel, str(event.get("thread_ts") or ts))
+        posts = self._own_thread_posts.pop(key, [])
+        posts.append((team, ts))
+        self._own_thread_posts[key] = posts[-self._OWN_THREAD_POSTS_PER_THREAD:]
+        cutoff = time.time() - self._OWN_THREAD_POST_TTL_S
+        for stale in [k for k, v in self._own_thread_posts.items() if _slack_ts_float(v[-1][1]) < cutoff]:
+            del self._own_thread_posts[stale]
+        while len(self._own_thread_posts) > self._OWN_THREAD_POSTS_MAX:
+            del self._own_thread_posts[next(iter(self._own_thread_posts))]
+
+    def own_post_in_thread_since(self, chat_id: str, thread_id: str, since: float) -> bool:
+        """True when this bot posted in *chat_id*/*thread_id* after *since* (epoch seconds) through
+        something other than this adapter's own sends (those are in ``_bot_message_ts``: tool
+        progress, interim text, streams are not an answer from a tool)."""
+        cutoff = max(since, time.time() - self._OWN_THREAD_POST_TTL_S)
+        return any(
+            _slack_ts_float(ts) > cutoff and ts not in self._bot_message_ts
+            and self._workspace_message_marker(team, ts) not in self._bot_message_ts
+            for team, ts in self._own_thread_posts.get((str(chat_id), str(thread_id)), ()))
 
     async def _drop_bot_sender(self, event: dict) -> bool:
         """allow_bots gate: ``none`` drops all bot posts (default), ``mentions`` those not

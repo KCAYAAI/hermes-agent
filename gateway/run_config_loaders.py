@@ -232,20 +232,30 @@ class GatewayConfigLoadersMixin:
             return _profile_channel_overrides(self._resolve_profile_home_for_source(source), source.platform)
         return config
 
-    def _silence_allowed_for_source(self, source, display_kind, reply_expected, agent_result) -> bool:
+    def _silence_allowed_for_source(
+        self, source, display_kind, reply_expected, agent_result, *, turn_started_at=None, session_id=None,
+    ) -> bool:
         """Evaluate existing exemptions before consulting the optional room/platform permission.
 
         An explicit ``allow_silence`` (room or platform, true or false) decides. Only where it is
-        unset everywhere does the warning policy apply: with warning notifications hidden for the
-        turn's platform, the unexpected-silence notice is one of them, so a healthy marker-only
-        final in a shared chat stays silent instead. Never in a DM: there the notice is the only
-        answer a direct question gets, and suppression predates this rule (legacy default).
+        unset everywhere do the shared-chat rules apply, never in a DM (there the notice is the only
+        answer a direct question gets): a healthy marker-only final stays silent when this bot
+        already posted in the same thread since *turn_started_at* (the agent answered through a
+        script or tool), or when warning notifications are hidden for the turn's platform (the
+        unexpected-silence notice is one of them; legacy default).
         """
         from gateway.response_filters import silence_allowed
         if silence_allowed(display_kind, reply_expected):
             return True
         allow = self._room_allow_silence(source)
         shared = str(getattr(source, "chat_type", "") or "").strip().lower() not in _DM_CHAT_TYPES
+        if (allow is None and shared and turn_started_at is not None
+                and silence_allowed(display_kind, reply_expected, allow_silence=True, agent_result=agent_result)
+                and self._own_thread_post_since(source, turn_started_at)):
+            logger.info("silence marker kept silent: the bot already posted in this thread: "
+                        "platform=%s session=%s chat=%s thread=%s", source.platform.value,
+                        session_id or "unknown", source.chat_id or "unknown", source.thread_id)
+            return True
         if allow is None and shared and self._silence_notice_suppressed(source):
             silent = silence_allowed(display_kind, reply_expected, allow_silence=True, agent_result=agent_result)
             if silent:
@@ -253,6 +263,19 @@ class GatewayConfigLoadersMixin:
                             source.platform.value, source.chat_id or "unknown")
             return silent
         return silence_allowed(display_kind, reply_expected, allow_silence=allow, agent_result=agent_result)
+
+    def _own_thread_post_since(self, source: SessionSource, since: float) -> bool:
+        """Whether the bot answering *source* posted in its thread after *since*, as its platform
+        reported it (Slack: ``own_post_in_thread_since``). Unknown or failed lookups keep the notice."""
+        adapter_for = getattr(self, "_delivery_adapter_for", None)  # GatewayRunner (authz mixin)
+        if not source.thread_id or not callable(adapter_for):
+            return False
+        try:
+            probe = getattr(adapter_for(source), "own_post_in_thread_since", None)
+            return callable(probe) and probe(source.chat_id, source.thread_id, since) is True
+        except Exception:
+            logger.debug("Own thread post lookup failed for %s; keeping the notice", source.chat_id, exc_info=True)
+            return False
 
     def _silence_notice_suppressed(self, source: SessionSource) -> bool:
         """``display.suppress_warning_notifications`` for ``source.platform`` in the serving profile.

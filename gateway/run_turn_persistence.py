@@ -132,8 +132,12 @@ class GatewayTurnPersistenceMixin:
         # the exchange in silence, and the visible fallback would be runtime text it answers (#137027).
         if not automatic_notices_allowed(_silence_source):
             _silence_reply_expected = False
+        # A same-thread post counts only for this event's own turn: in a queued chain an earlier
+        # message's answer is not an answer to the terminal one.
         if _intentional_silence and not self._silence_allowed_for_source(
             _silence_source, _silence_kind, _silence_reply_expected, agent_result,
+            turn_started_at=None if "queued_terminal_source" in agent_result else _msg_start_time,
+            session_id=getattr(session_entry, "session_id", None),
         ):
             logger.warning(
                 "silence marker rejected on a user turn: platform=%s chat=%s",
