@@ -36,7 +36,7 @@ async def test_every_busy_path_reply_skips_a_bot_peer(is_bot, sent):
 
 
 class _Runner(GatewayTurnMixin):
-    def _silence_allowed_for_source(self, source, display_kind, reply_expected, agent_result):
+    def _silence_allowed_for_source(self, source, display_kind, reply_expected, agent_result, **_kwargs):
         from gateway.response_filters import silence_allowed
         return silence_allowed(display_kind, reply_expected)
 
