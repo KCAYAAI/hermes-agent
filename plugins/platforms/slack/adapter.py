@@ -849,14 +849,34 @@ def _apply_slack_proxy(client: Any, proxy_url: Optional[str]) -> None:
         client.proxy = proxy_url
 
 
-def _slack_per_request_proxy_middleware(proxy_url: Optional[str]) -> Callable[..., Awaitable[Any]]:
+def _slack_ts_float(ts: Any) -> float:
+    """A Slack ts (``"1700000000.000100"``) as epoch seconds; 0.0 when it is not one."""
+    try:
+        return float(ts)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _slack_per_request_proxy_middleware(
+    proxy_url: Optional[str], observe: Optional[Callable[[Any], None]] = None,
+) -> Callable[..., Awaitable[Any]]:
     """Bolt ``before_authorize`` middleware re-applying *proxy_url* per request: Bolt builds a fresh
     ``AsyncWebClient`` per request and ``slack_sdk`` treats ``proxy=None`` as "unspecified" (reloads
     ``HTTP(S)_PROXY``, bypassing NO_PROXY), so "go direct" only survives if re-set
-    post-construction. Symptom otherwise: sends work but every inbound ``auth.test`` fails."""
+    post-construction. Symptom otherwise: sends work but every inbound ``auth.test`` fails.
 
-    async def pin_per_request_proxy(client: Any, next_: Callable[[], Awaitable[Any]]) -> Any:
+    *observe* gets every request body first: Bolt's IgnoringSelfEvents acks this bot's own message
+    events before any listener runs, so this is the one place they can be seen."""
+
+    async def pin_per_request_proxy(
+        client: Any, next_: Callable[[], Awaitable[Any]], body: Optional[dict] = None,
+    ) -> Any:
         _apply_slack_proxy(client, proxy_url)
+        if observe is not None:
+            try:
+                observe(body)
+            except Exception:  # bookkeeping only: never block an inbound event
+                logger.debug("[Slack] before_authorize observer failed", exc_info=True)
         return await next_()
 
     return pin_per_request_proxy
@@ -1051,6 +1071,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     _STATUS_MESSAGE_IDS_MAX = 2000
     _THREAD_CACHE_MAX = 2500
     _THREAD_CACHE_TTL = 60.0
+    # Own-bot thread posts (``own_post_in_thread_since``): threads kept, ts kept per thread, and
+    # how long a post can still answer a turn (longer than any gateway agent timeout).
+    _OWN_THREAD_POSTS_MAX = 1000
+    _OWN_THREAD_POSTS_PER_THREAD = 8
+    _OWN_THREAD_POST_TTL_S = 4 * 3600.0
+    # Messages this gateway posted itself, (channel, ts): never an answer from a script or tool.
+    _GATEWAY_POSTS_MAX = 4000
     # Watchdog: poll interval; reconnect after N ping_intervals of silence (Slack pings idle
     # sockets, so silence = wedged transport); grace after (re)connect for the first ping/pong.
     _socket_watchdog_interval_s = 15.0
@@ -1106,6 +1133,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Bot-sent message ts / @mentioned threads: replies there get answered without a mention.
         self._bot_message_ts: set[str] = set()
         self._mentioned_threads: set[str] = set()
+        # (channel, thread_ts) → recent (team_id, ts) this bot posted there, as Slack reported them;
+        # insertion-ordered so the least recently posted thread is evicted first.
+        self._own_thread_posts: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        # (channel, ts) of every message this gateway posted itself, insertion-ordered for eviction.
+        self._gateway_posts: dict[tuple[str, str], None] = {}
         # (team_id, channel_id, thread_ts) → Assistant thread metadata; lifecycle
         # events may precede message events and carry session-scoping identity.
         self._assistant_threads: dict[tuple[str, str, str], dict[str, str]] = {}
@@ -1833,7 +1865,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._team_clients, self._team_bot_user_ids, self._team_bot_names = {}, {}, {}
             self._app = AsyncApp(
                 token=bot_tokens[0], client=self._new_web_client(bot_tokens[0], proxy_url),
-                before_authorize=_slack_per_request_proxy_middleware(proxy_url))
+                before_authorize=_slack_per_request_proxy_middleware(proxy_url, self._note_own_bot_post))
             _apply_slack_proxy(self._app.client, proxy_url)
             for token in bot_tokens:
                 await self._authenticate_workspace(token, proxy_url)
@@ -1911,6 +1943,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             seed_text = t("platform.slack.handoff.seed",
                           name=(name or t("platform.shared.handoff.default_name")).strip()[:80])
             result = await client.chat_postMessage(channel=parent_chat_id, text=seed_text)
+            self._gateway_posts_note(parent_chat_id, _slack_response_payload(result))
             ts = _slack_response_payload(result).get("ts")
             return str(ts) if ts else None
         except Exception as exc:
@@ -2188,6 +2221,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         its cleanup list, so the adapter takes the new card down itself and the caller sends
         nothing to it."""
         await self._start_native_task_card_stream(client, stream, metadata)
+        self._gateway_posts_note(stream.channel, stream.stream_ts)
         if not stream.retired:
             return True
         self._dispose_retired_task_card(client, stream.channel, stream.stream_ts)
@@ -2460,6 +2494,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             client_fn = lambda: self._get_client(chat_id, team_id=team_id)
             last_result = await self._call_with_block_fallback(
                 client_fn, "chat_postMessage", kwargs, "send")
+            self._gateway_posts_note(chat_id, last_result)  # every chunk, before the next await
         return last_result
 
     @staticmethod
@@ -2761,6 +2796,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         ts = response.get("ts") if response else None
         if not ts:
             raise RuntimeError("chat.startStream returned no ts")
+        self._gateway_posts_note(chat_id, str(ts))
         self._active_streams[stream_key] = {
             "ts": str(ts), "draft_id": draft_id, "sent": text, "started": time.time(),
             "base": base}
@@ -4993,6 +5029,61 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                     "so a retry or edit can re-drive the turn", self.name, _ts)
             raise
 
+    def _note_own_bot_post(self, body: Any) -> None:
+        """Record a message this bot posted (a script, ``hermes send``, a tool) as Slack reports it.
+
+        Only this adapter's own bot user ids count, so another profile's bot in the same thread does
+        not. Edits, deletions and every non-message event are ignored. Bounded and expiring."""
+        event = body.get("event") if isinstance(body, dict) else None
+        if not isinstance(event, dict) or event.get("type") != "message" or event.get("subtype") not in (
+                None, "", "file_share", "thread_broadcast", "bot_message"):
+            return
+        user, channel, ts = (str(event.get(k) or "") for k in ("user", "channel", "ts"))
+        if not (user and channel and ts) or user not in own_bot_ids(self._bot_user_id, self._team_bot_user_ids):
+            return
+        team = str(body.get("team_id") or event.get("team") or "")
+        key = (channel, str(event.get("thread_ts") or ts))
+        posts = self._own_thread_posts.pop(key, [])
+        posts.append((team, ts))
+        self._own_thread_posts[key] = posts[-self._OWN_THREAD_POSTS_PER_THREAD:]
+        cutoff = time.time() - self._OWN_THREAD_POST_TTL_S
+        for stale in [k for k, v in self._own_thread_posts.items() if _slack_ts_float(v[-1][1]) < cutoff]:
+            del self._own_thread_posts[stale]
+        while len(self._own_thread_posts) > self._OWN_THREAD_POSTS_MAX:
+            del self._own_thread_posts[next(iter(self._own_thread_posts))]
+
+    def own_post_in_thread_since(self, chat_id: str, thread_id: str, since: float) -> bool:
+        """True when this bot posted in *chat_id*/*thread_id* after *since* (epoch seconds) through
+        something other than this gateway (a script, ``hermes send`` from another process, a tool's own
+        client). Every message the gateway posts itself is excluded (``_gateway_posts_note``)."""
+        cutoff = max(since, time.time() - self._OWN_THREAD_POST_TTL_S)
+        chat, posted = str(chat_id), self.__dict__.get("_gateway_posts", {})
+        return any(
+            _slack_ts_float(ts) > cutoff and (chat, ts) not in posted
+            for _team, ts in self._own_thread_posts.get((chat, str(thread_id)), ()))
+
+    def _gateway_posts_note(self, chat_id: Any, posted: Any) -> None:
+        """Record a message this gateway itself posted (*posted*: a Slack response or its ts), so the
+        same-thread check never reads it as an answer from a script or tool. Called right after Slack
+        answers, before any other await, so a cancel cannot split the post from its record. Keyed by
+        (channel, ts) alone: a ts is unique in its channel, and an echo's team fields can name a Slack
+        Connect partner org instead of the workspace the gateway sent from."""
+        try:  # bookkeeping only: never fail or delay the send that called it
+            ts = posted
+            if not isinstance(posted, (str, int, float)):
+                ts = posted.get("ts") or posted.get("message_ts") if hasattr(posted, "get") else None
+            if not ts or not chat_id:
+                return
+            # Created on first use: adapters built without __init__ (tests) and old pickles have none.
+            posts = self.__dict__.setdefault("_gateway_posts", {})
+            key = (str(chat_id), str(ts))
+            posts.pop(key, None)
+            posts[key] = None
+            while len(posts) > self._GATEWAY_POSTS_MAX:
+                del posts[next(iter(posts))]
+        except Exception:
+            logger.debug("[Slack] could not record a gateway post", exc_info=True)
+
     async def _drop_bot_sender(self, event: dict) -> bool:
         """allow_bots gate: ``none`` drops all bot posts (default), ``mentions`` those not
         @mentioning us, ``all`` accepts — own posts always drop (echo loops). Unlabeled events
@@ -5510,7 +5601,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if thread_ts:
             kwargs["thread_ts"] = thread_ts
         team_id = self._metadata_team_id(metadata) if team_scoped else None
-        return await self._get_client(chat_id, team_id=team_id).chat_postMessage(**kwargs)
+        result = await self._get_client(chat_id, team_id=team_id).chat_postMessage(**kwargs)
+        self._gateway_posts_note(chat_id, result)
+        return result
 
     async def _send_interactive_prompt(
         self, chat_id: str, metadata: Optional[dict[str, Any]],
@@ -5846,6 +5939,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             result = await self._get_client(
                 chat_id, team_id=self._metadata_team_id(metadata)
             ).chat_postMessage(**kwargs)
+            self._gateway_posts_note(chat_id, result)
             msg_ts = result.get("ts", "")
             if not msg_ts:
                 return SendResult(success=False, error="No message timestamp returned")
@@ -6287,8 +6381,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 thread_ts = message.get("thread_ts") or msg_ts  # stay in the same thread
                 if thread_ts:
                     post_kwargs["thread_ts"] = thread_ts
-                await self._get_client(channel_id, team_id=team_id or None).chat_postMessage(
-                    **post_kwargs)
+                self._gateway_posts_note(channel_id, await self._get_client(
+                    channel_id, team_id=team_id or None).chat_postMessage(**post_kwargs))
             logger.info(
                 "Slack button resolved slash-confirm for session %s (choice=%s, user=%s)",
                 session_key, choice, user_id)
