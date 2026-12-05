@@ -1106,6 +1106,13 @@ class TestSlackProxyBehavior:
         await pin_proxy(client=per_request_client, next_=_continue)
         assert per_request_client.proxy == "http://proxy.example.com:3128"
         assert continued is True
+        # The same middleware records the serving bot's own thread posts: Bolt acks self events
+        # before any listener runs (silence after a same-thread post).
+        own_post = {"type": "event_callback", "event": {
+            "type": "message", "channel": "C1", "user": "U_primary", "bot_id": "B1",
+            "ts": f"{time.time():.6f}", "thread_ts": "1700000001.000001"}}
+        await pin_proxy(client=per_request_client, body=own_post, next_=_continue)
+        assert adapter.own_post_in_thread_since("C1", "1700000001.000001", time.time() - 60) is True
         assert "hermes_feedback" in created_apps[0].registered_actions
         assert "hermes_clarify_other" in created_apps[0].registered_actions
         clarify_choice_patterns = [
