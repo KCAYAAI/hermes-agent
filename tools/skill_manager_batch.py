@@ -253,6 +253,11 @@ def _rollback(snapshots, find_skill, results):
         except Exception as exc:
             notes.append(f"ROLLBACK FAILED for '{nm}' ({exc})"
                          + (f"; snapshot preserved at '{snap}'" if snap is not None else ""))
+    # A lookup may have rebuilt the shared index between an applied op's clear and this restore; the
+    # restored names must not be served from it (KC, Fable r47).
+    with suppress(Exception):
+        from tools.skills_tool import clear_skill_lookup_index
+        clear_skill_lookup_index()
     return ("; ".join(notes) if notes else "all touched skills rolled back"), bool(notes)
 
 
