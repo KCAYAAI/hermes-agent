@@ -296,8 +296,12 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
                 "skills dir resolve failed; categorized lookups fall back to the unresolved path",
                 exc_info=True)
             local_root = _skills_dir()
-    display_matches: list[Path] = []
-    seen_display: set = set()
+    # Two passes over one walk: folder and categorized names first, frontmatter only when no folder
+    # matched anywhere. Same answer as checking all three per skill (a frontmatter match was only
+    # used after the whole scan), without reading every SKILL.md the walk passes on the way to a
+    # folder match. In the multiplexed gateway those reads ran on every skill_manage call and each
+    # one waited for the GIL, so a write took minutes.
+    walked: list[list[Path]] = []
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
             continue
@@ -307,7 +311,9 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
                 is_local = skills_dir.resolve() == local_root
             except OSError:
                 is_local = skills_dir == local_root
-        for skill_dir in _iter_skill_dirs(skills_dir):
+        skill_dirs = list(_iter_skill_dirs(skills_dir))
+        walked.append(skill_dirs)
+        for skill_dir in skill_dirs:
             if skill_dir.name == name:
                 return {"path": skill_dir}
             if local_root is not None and (
@@ -316,6 +322,10 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
                     and resolved.relative_to(local_root).as_posix() == name)  # POSIX form
             ):
                 return {"path": skill_dir}
+    display_matches: list[Path] = []
+    seen_display: set = set()
+    for skill_dirs in walked:
+        for skill_dir in skill_dirs:
             if _read_frontmatter_name(skill_dir / "SKILL.md") == name:
                 key = skill_dir / "SKILL.md"
                 with suppress(Exception):
