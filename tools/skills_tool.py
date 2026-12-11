@@ -8,9 +8,12 @@ import contextvars
 import errno
 import json
 import logging
+import marshal
 import os
 import stat
 import string
+import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
@@ -775,9 +778,188 @@ def _build_lookup_index(key: str) -> _LookupIndex:
     """Signature and stats first, then read: a write racing the build shows as a change next call.
     The TTL runs from the end of the build, so a slow build is not stale the moment it is done. The
     generation and start time are taken before anything is read, so a clear or a change during the
-    build always wins over what the build saw."""
-    from agent.skill_utils import iter_skill_index_files
+    build always wins over what the build saw. In the gateway the walk runs in a child process
+    (``_build_lookup_fields_in_child``); any failure there falls back to the walk in this process."""
     generation, started = _LOOKUP_GENERATION, time.monotonic()
+    fields = _build_lookup_fields_in_child(key) if _lookup_child_enabled() else None
+    if fields is None:
+        fields = _build_lookup_fields(key)
+    (signature, stats, skill_mds, root_skill, by_folder, by_frontmatter, by_filename, linked_dirs,
+     plain) = fields
+    return _LookupIndex(signature, stats, time.monotonic(), skill_mds, root_skill, by_folder, by_frontmatter,
+                        by_filename, linked_dirs, plain, generation, started)
+
+
+# The gateway is one Python process for every profile, and every profile's skills dir is the same
+# tree. A build makes thousands of system calls; each gives the GIL up and waits to get it back
+# behind the gateway's other threads, so a build that takes about 1 s alone took about 5 minutes
+# under evening load while every lookup that needed it waited. In the gateway the walk runs in a
+# child process of the same interpreter and import path, which hands back the finished maps.
+# HERMES_SKILL_LOOKUP_SUBPROCESS=0 turns it off; CLI, TUI and tests keep the in-process walk.
+_LOOKUP_CHILD_TIMEOUT_SECONDS = 120.0
+# The child imports tools.skills_tool from disk, which after an in-place update can be newer than the
+# code this process loaded: a reply in another format is refused and the walk runs in-process.
+_LOOKUP_CHILD_FORMAT = 1
+_LOOKUP_CHILD_CODE = (
+    "import json, sys\n"
+    "sys.path[:] = json.loads(sys.argv[1])\n"
+    "from tools.skills_tool import _child_lookup_payload\n"
+    "sys.stdout.buffer.write(_child_lookup_payload(sys.argv[2]))\n"
+    "sys.stdout.buffer.flush()\n"
+)
+_LOOKUP_FIELD_TYPES = (list, list, list, (int, type(None)), dict, dict, dict, frozenset, bool)
+
+
+class _ChildNameTooLong(OSError):
+    """The child's walk hit ENAMETOOLONG: raised here exactly as the in-process walk would raise it."""
+
+
+def _child_interpreter_flags() -> list:
+    """The interpreter options -I would drop that change what the child reads or writes: no
+    bytecode writes, a pycache prefix, UTF-8 mode (filename decoding)."""
+    flags = []
+    if sys.dont_write_bytecode:
+        flags.append("-B")
+    if getattr(sys, "pycache_prefix", None):
+        flags += ["-X", f"pycache_prefix={sys.pycache_prefix}"]
+    if sys.flags.utf8_mode:
+        flags += ["-X", "utf8"]
+    return flags
+
+
+def _lookup_child_enabled() -> bool:
+    if not os.environ.get("_HERMES_GATEWAY"):
+        return False
+    switch = os.environ.get("HERMES_SKILL_LOOKUP_SUBPROCESS", "1").strip().lower()
+    return switch not in {"0", "false", "no", "off"}
+
+
+_PROCESS_RELATIVE_PREFIXES = ("/proc/", "/dev/fd/", "/dev/std")
+
+
+def _process_relative(path: str) -> bool:
+    return path == "/proc" or path.startswith(_PROCESS_RELATIVE_PREFIXES)
+
+
+def _resolves_through_process(path: str, limit: int = 40) -> bool:
+    """True when resolving *path* (absolute) names /proc or /dev/fd at any step: each component and
+    every link text along the chain, followed one hop at a time the way the kernel resolves it. A
+    realpath alone misses a chain such as ``x -> /tmp/hop -> /proc/self/fd/0``, whose end is a
+    real file in the parent but another file in the child."""
+    resolved, pending, hops = "/", [part for part in path.split("/") if part], 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            resolved = os.path.dirname(resolved) or "/"
+            continue
+        candidate = os.path.join(resolved, part)
+        if _process_relative(candidate):
+            return True
+        try:
+            if not os.path.islink(candidate):
+                resolved = candidate
+                continue
+            target = os.readlink(candidate)
+        except OSError:
+            return False
+        hops += 1
+        if hops > limit or _process_relative(target):
+            return hops <= limit
+        if os.path.isabs(target):
+            resolved = "/"
+        pending[:0] = [p for p in target.split("/") if p]
+    return False
+
+
+def _tree_has_process_relative_link(key: str) -> bool:
+    """True when *key* or any link the index walk can reach resolves through /proc or /dev/fd: those
+    name the caller's own descriptors, cwd or root, which a child process does not share (Astra r47
+    pass 1). Prunes what the index walk prunes (excluded dirs, a skill's support dirs, directories
+    already entered). Runs in the child only, where its system calls cost the gateway nothing."""
+    from agent.skill_utils import EXCLUDED_SKILL_DIRS, SKILL_SUPPORT_DIRS
+
+    if _resolves_through_process(os.path.abspath(key)):
+        return True
+    seen, stack = {os.path.realpath(key)}, [key]
+    while stack:
+        directory = stack.pop()
+        try:
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        has_skill_md = any(entry.name == "SKILL.md" for entry in entries)
+        for entry in entries:
+            try:
+                is_link = entry.is_symlink()
+                if is_link and _resolves_through_process(os.path.abspath(entry.path)):
+                    return True
+                if not entry.is_dir():
+                    continue
+                if entry.name in EXCLUDED_SKILL_DIRS or (has_skill_md and entry.name in SKILL_SUPPORT_DIRS):
+                    continue
+                target = os.path.realpath(entry.path)
+                if target in seen:
+                    continue
+                seen.add(target)
+                stack.append(entry.path)
+            except OSError:
+                continue
+    return False
+
+
+def _child_lookup_payload(key: str) -> bytes:
+    """Run in the child: the build's walk, marshalled (tuples, frozensets and ints keep their
+    types, so the parent's ``==`` checks against a fresh signature still hold). A tree with a
+    process-relative link is handed back to the parent's own walk."""
+    if _tree_has_process_relative_link(key):
+        return marshal.dumps(("in-process", "process-relative link"))
+    try:
+        return marshal.dumps(("ok", _LOOKUP_CHILD_FORMAT, _build_lookup_fields(key)))
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            return marshal.dumps(("oserror", errno.ENAMETOOLONG))
+        raise
+
+
+def _build_lookup_fields_in_child(key: str) -> Optional[tuple]:
+    """The build's fields from a child process, or None (logged) to build in this process."""
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", *_child_interpreter_flags(), "-c", _LOOKUP_CHILD_CODE,
+             json.dumps(sys.path), key],
+            stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=_LOOKUP_CHILD_TIMEOUT_SECONDS, check=False)
+        if done.returncode != 0:  # exit status only: a traceback's text is not logged
+            raise RuntimeError(f"child exited {done.returncode}")
+        # Our own child, same interpreter; marshal builds data, never runs it, and every field's
+        # type is checked below before anything uses it.
+        reply = marshal.loads(done.stdout)  # noqa: S302
+        status, value = reply[0], reply[-1]
+        if status == "oserror" and value == errno.ENAMETOOLONG:
+            raise _ChildNameTooLong(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), key)
+        if status == "in-process":
+            logger.warning("Skill lookup index of %s is built in-process (%s)", key, value)
+            return None
+        if (status != "ok" or len(reply) != 3 or reply[1] != _LOOKUP_CHILD_FORMAT
+                or not isinstance(value, tuple) or len(value) != len(_LOOKUP_FIELD_TYPES)
+                or not all(isinstance(v, t) for v, t in zip(value, _LOOKUP_FIELD_TYPES))):
+            raise ValueError("unexpected reply from the child")
+        return value
+    except _ChildNameTooLong:
+        raise
+    except Exception as exc:
+        logger.warning("Skill lookup index build in a child process failed (%s: %s); building in-process",
+                       type(exc).__name__, exc)
+        return None
+
+
+def _build_lookup_fields(key: str) -> tuple:
+    """The walk of one build: ``(signature, stats, skill_mds, root_skill, by_folder, by_frontmatter,
+    by_filename, linked_dirs, plain)``. Reads only *key*; safe to run in a child process."""
+    from agent.skill_utils import iter_skill_index_files
     root = Path(key)
     signature = _lookup_signature(key)
     skill_mds = [os.path.relpath(smd, key) for smd in iter_skill_index_files(root, "SKILL.md")]
@@ -800,8 +982,8 @@ def _build_lookup_index(key: str) -> _LookupIndex:
         normed = tuple(os.path.normcase(part) for part in parts)
         by_filename.setdefault(normed[-1], []).append((os.path.join(*parts), normed))
     linked_dirs, plain = _tree_links(key)
-    return _LookupIndex(signature, stats, time.monotonic(), skill_mds, root_skill, by_folder, by_frontmatter,
-                        by_filename, linked_dirs, plain, generation, started)
+    return (signature, stats, skill_mds, root_skill, by_folder, by_frontmatter, by_filename, linked_dirs,
+            plain)
 
 
 def _index_is_current(key: str, index: _LookupIndex) -> bool:
