@@ -16,6 +16,20 @@ from typing import Any, Optional
 
 logger = logging.getLogger("gateway.run")
 
+# KC: since upstream #169673 a Slack audio upload (not a recorded clip) is typed AUDIO: native audio for a model
+# that takes it, otherwise only a path note. KC transcribed every Slack audio upload before; keep that for each
+# upload the session's model does not take natively, so Claude and Sol profiles still read a transcript.
+KC_SLACK_AUDIO_FILE_STT = True
+
+
+def _kc_slack_audio_upload(event) -> bool:
+    """A Slack audio upload (AUDIO, not a recorded clip) KC transcribes when its consumer cannot hear it."""
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageType
+
+    return (KC_SLACK_AUDIO_FILE_STT and getattr(event, "message_type", None) == MessageType.AUDIO
+            and getattr(getattr(event, "source", None), "platform", None) == Platform.SLACK)
+
 
 def _session_route(runner, source, session_key: Optional[str], cfg: dict) -> tuple[str, str, str, str]:
     """``(provider, model, requested_provider, api_mode)`` the upcoming turn will use."""
@@ -59,6 +73,29 @@ class GatewayInboundNativeMediaMixin:
         except Exception as exc:
             logger.debug("media_input: decision failed, falling back to text: %s", exc, exc_info=True)
             return "text", "text"
+
+    async def _kc_slack_audio_upload_as_voice(self, event, session_key: Optional[str]) -> None:
+        """KC: retype a Slack audio upload VOICE (speech-to-text, as live) when the session's model does not take
+        audio natively. Runs where an event enters, after the pending-reply intercepts (a clarify captures its
+        prompt before any await and retypes its own reply) and before the authority, busy steer, queue and replay
+        checks read the event's type, so each of them sees the same VOICE event as live."""
+        from gateway.platforms.event import MessageType
+
+        if not _kc_slack_audio_upload(event):
+            return
+        audio_mode, _video_mode = await asyncio.to_thread(
+            self._decide_media_input_modes, source=event.source, session_key=session_key)
+        if audio_mode != "native":
+            event.message_type = MessageType.VOICE
+
+    def _kc_slack_audio_upload_for_text_reply(self, event) -> None:
+        """KC: an authorized reply to a pending clarify takes text only, so its Slack audio upload is VOICE
+        (transcribed, as live) whatever the session's model hears. Synchronous: no await between the clarify's
+        prompt capture and its speech-to-text paths."""
+        from gateway.platforms.event import MessageType
+
+        if _kc_slack_audio_upload(event):
+            event.message_type = MessageType.VOICE
 
     async def _route_inbound_native_media(
         self, source, session_key: str, audio_file_paths: list[str], video_paths: list[str],
