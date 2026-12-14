@@ -401,6 +401,7 @@ class GatewayInboundMixin(
             return None
         if _pending_clarify is None or self._refused_clarify(event, _pending_clarify.clarify_id):
             return None  # another member's message is their own message, not this clarify's answer
+        self._kc_slack_audio_upload_for_text_reply(event)  # KC: a clarify takes text, even on a native-audio model
         _clarify_has_audio = bool(self._pending_event_audio_paths(event))
         _raw_clarify_reply = await self._prepare_clarify_reply_text(event)
 
@@ -1399,6 +1400,8 @@ class GatewayInboundMixin(
         _answered, _reply = await self._hm_pre_turn_intercepts(event, source, _quick_key, is_internal)
         if _answered:
             return _reply
+        # KC: after the clarify captured its prompt (it retypes its own reply), before every turn reader.
+        await self._kc_slack_audio_upload_as_voice(event, _quick_key)
 
         _owned, _authority_reply = await self._hm_authority_admission(event, source, _quick_key, is_internal)
         if _owned:
