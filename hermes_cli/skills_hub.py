@@ -1520,10 +1520,13 @@ def do_opt_in(sync: bool = False, console: Optional[Console] = None,
 
 
 def do_repair_official(name: str, restore: bool = False, console: Optional[Console] = None,
-                       skip_confirm: bool = False, invalidate_cache: bool = True) -> None:
+                       skip_confirm: bool = False, invalidate_cache: bool = True) -> Optional[bool]:
     """Backfill or restore official optional skills from repo source."""
     from tools.skills_sync_optional import restore_official_optional_skill
     c = console or _console
+    if restore:  # KC: the r55 reviews found cases where a repair hides or loses a user's skill file
+        c.print("[bold red]Repair not run:[/] --restore is turned off in this KC release. No files were changed.\n")
+        return False
     if restore and not skip_confirm and not _confirm_or_cancel(
         c, f"\n[bold]Restore official optional skill '{name}' from repo source?[/]",
         "[dim]Existing matching active copies will be moved to a restore backup before copying the official source.[/]",

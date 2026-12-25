@@ -24,6 +24,9 @@ _ADDED, _REMOVED, _CHANGED, _ALL = "Added to", "Removed from", "Changed in", "Ev
 _LINE = rf"\n(?:{_ADDED}|{_REMOVED}|{_CHANGED}|{_ALL}) (?:{'|'.join(_LABELS.values())}): [^\n]*"
 _NOTE_RE = re.compile(rf"\n{{0,2}}({re.escape(_HEAD)}(?:{_LINE})+)")
 _ARROW = " -> "
+# KC: off until upstream's replay of a chat's own writes is settled; the r55 reviews found cases where the note is
+# false or fails the turn. An open chat then learns of a memory change when its prompt is rebuilt, as before.
+ANNOUNCE_CHANGES = False
 
 
 def _swap(entries: list[str], old: Optional[str], new: Optional[str]) -> None:
@@ -124,6 +127,8 @@ def stage_memory_note(agent: Any, prompt: Any, messages: list[Any]) -> None:
     """Set this turn's note, empty when the model already knows what is saved. Forks that share a parent's
     transcript are not the user's next message, and a codex_app_server thread takes no ``api_content``."""
     agent._memory_note, agent._memory_note_superseded = "", False
+    if not ANNOUNCE_CHANGES:
+        return
     store = getattr(agent, "_memory_store", None)
     if (not store or not prompt or not isinstance(prompt, str) or getattr(agent, "_persist_disabled", False)
             or getattr(agent, "api_mode", None) == "codex_app_server"):
@@ -136,12 +141,14 @@ def stage_memory_note(agent: Any, prompt: Any, messages: list[Any]) -> None:
 
 
 def without_memory_note(text: str) -> str:
-    return _NOTE_RE.sub("", text) if _HEAD in text else text
+    return _NOTE_RE.sub("", text) if ANNOUNCE_CHANGES and _HEAD in text else text
 
 
 def drop_superseded_notes(agent: Any, messages: list[Any]) -> None:
     """Compaction rebuilt the prompt from saved memory: older notes on the kept rows, and this turn's own when its
     context is composed again, must not contradict it."""
+    if not ANNOUNCE_CHANGES:
+        return
     agent._memory_note_superseded = True
     for message in messages:
         if isinstance(message, dict) and any(_notes(message)):
@@ -153,6 +160,6 @@ def drop_superseded_notes(agent: Any, messages: list[Any]) -> None:
 def wire_content(content: Any, sidecar: str) -> Any:
     """What a row's ``api_content`` sends. Parts (an image turn) keep their media: the saved sidecar is their text
     projection plus the note, so only the note is added."""
-    if not isinstance(content, list):
+    if not ANNOUNCE_CHANGES or not isinstance(content, list):
         return sidecar
     return [*content, *({"type": "text", "text": note} for note in _NOTE_RE.findall(sidecar)[-1:])]

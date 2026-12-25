@@ -958,7 +958,10 @@ def invalidate_system_prompt(agent: Any) -> None:
         agent._plugin_system_prompt_sections_previous = agent._plugin_system_prompt_sections_snapshot
         del agent._plugin_system_prompt_sections_snapshot
     if agent._memory_store:
-        agent._memory_store.load_from_disk()
+        try:
+            agent._memory_store.load_from_disk()
+        except OSError:  # KC: upstream now also rebuilds on the turn after a gateway /compress; do not fail it
+            logger.warning("Could not reload saved memory; the prompt keeps the last loaded copy.", exc_info=True)
 
 
 _PROMPT_STATE_FIELDS = (

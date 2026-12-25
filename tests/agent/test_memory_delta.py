@@ -47,6 +47,11 @@ class Chat:
         return _user_texts(self.request)[-1]
 
 
+@pytest.fixture(autouse=True)
+def _notes_on(monkeypatch):
+    monkeypatch.setattr("agent.memory_delta.ANNOUNCE_CHANGES", True)  # KC ships with the note off
+
+
 @pytest.fixture
 def chat():
     home = Path(os.environ["HERMES_HOME"])
