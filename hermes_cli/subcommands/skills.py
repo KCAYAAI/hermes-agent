@@ -147,7 +147,7 @@ def build_skills_parser(subparsers, *, cmd_skills: Callable) -> None:
     skills_repair_official.add_argument(
         "name", help="Official optional skill folder/frontmatter name, or 'all'")
     _flag(skills_repair_official, "--restore",
-        help="Restore from official optional source, backing up existing matching copies")
+        help="Turned off in this KC release (restores from the official optional source)")
     add_yes_flag(skills_repair_official, "Skip confirmation prompt when using --restore")
 
     skills_publish = skills_subparsers.add_parser("publish", help="Publish a skill to a registry")
